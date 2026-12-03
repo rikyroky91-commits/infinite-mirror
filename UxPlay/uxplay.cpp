@@ -132,6 +132,9 @@ static bool show_client_FPS_data = false;
 /* Infinite Mirror GUI extensions */
 static bool gui_stats = false;       /* -stats : print "@@" machine-readable reports for the GUI */
 static bool gui_low_latency = false; /* -lowlat : leaky 2-frame video queue */
+static unsigned int gui_audio_jitter_ms = 0; /* -ajitter : audio jitter buffer when -vsync no */
+extern "C" void raop_buffer_take_stats(unsigned int *concealed, unsigned int *reordered, unsigned int *too_late);
+extern "C" unsigned int raop_rtp_take_nodata(void);
 static uint64_t gui_bytes = 0;
 static unsigned int gui_frames = 0;
 static uint64_t gui_window_start = 0;
@@ -1929,6 +1932,15 @@ static void parse_arguments (int argc, char *argv[]) {
             gui_stats = true;
         } else if (arg == "-lowlat") {
             gui_low_latency = true;
+        } else if (arg == "-ajitter") {
+            /* Infinite Mirror: audio jitter buffer in ms, used with -vsync no */
+            if (!option_has_value(i, argc, arg, argv[i+1])) exit(1);
+            unsigned int n = 500;    /* get_value: positive decimal <= 500 */
+            if (!get_value(argv[++i], &n)) {
+                fprintf(stderr, "invalid -ajitter %s: must be 1-500 millisecs\n", argv[i]);
+                exit(1);
+            }
+            gui_audio_jitter_ms = n;
         } else if (arg == "-FPSdata") {
             show_client_FPS_data = true;
         } else if (arg == "-reset") {
@@ -2848,10 +2860,12 @@ extern "C" void report_client_request(void *cls, char *deviceid, char * model, c
 }
 
 extern "C" void audio_process (void *cls, raop_ntp_t *ntp, audio_decode_struct *data) {
-    if (dump_audio) {
+    /* 4-byte "no data" slots (AAC-ELD mirroring) only go to the renderer, which plays silence */
+    bool no_data = (data->data_len == 4);
+    if (dump_audio && !no_data) {
         dump_audio_to_file(data->data, data->data_len, (data->data)[0] & 0xf0);
     }
-    if (mux_to_file) {
+    if (mux_to_file && !no_data) {
         mux_renderer_push_audio(data->data, data->data_len, data->ntp_time_remote);
     }
     if (use_audio) {
@@ -2926,13 +2940,20 @@ extern "C" void video_process (void *cls, raop_ntp_t *ntp, video_decode_struct *
         uint64_t elapsed = now - gui_window_start;
         if (elapsed >= SECOND_IN_NSECS) {
             double secs = (double) elapsed / SECOND_IN_NSECS;
-            printf("@@STATS kbps=%.0f fps=%.1f codec=%s gap=%.0f dropped=%u netmin=%.0f netmax=%.0f pc=%d\n",
+            unsigned int apk = 0, alost = 0, alate = 0;
+            int amax = 0;
+            unsigned int aconc = 0, areord = 0, atoolate = 0;
+            if (use_audio) audio_renderer_take_stats(&apk, &alost, &alate, &amax);
+            raop_buffer_take_stats(&aconc, &areord, &atoolate);
+            printf("@@STATS kbps=%.0f fps=%.1f codec=%s gap=%.0f dropped=%u netmin=%.0f netmax=%.0f pc=%d"
+                   " apk=%u alost=%u alate=%u amax=%d aconc=%u areord=%u atoolate=%u anodata=%u\n",
                    (double) gui_bytes * 8.0 / 1000.0 / secs,
                    (double) gui_frames / secs, data->is_h265 ? "H.265" : "H.264",
                    (double) gui_max_gap / 1000000.0, video_renderer_take_dropped_frames(),
                    gui_net_min ? (double) gui_net_min / 1000000.0 : -1.0,
                    gui_net_max ? (double) gui_net_max / 1000000.0 : -1.0,
-                   video_renderer_take_pc_delay_ms());
+                   video_renderer_take_pc_delay_ms(), apk, alost, alate, amax, aconc, areord, atoolate,
+                   raop_rtp_take_nodata());
             fflush(stdout);
             gui_bytes = 0;
             gui_frames = 0;
@@ -3804,6 +3825,9 @@ int main (int argc, char *argv[]) {
     logger_set_level(render_logger, log_level);
 
     if (use_audio) {
+        if (!video_sync && gui_audio_jitter_ms) {
+            audio_renderer_set_jitter_buffer(gui_audio_jitter_ms);
+        }
         audio_renderer_init(render_logger, audiosink.c_str(), &audio_sync, &video_sync, audio_rtp_pipeline.c_str());
     } else {
         LOGI("audio_disabled");

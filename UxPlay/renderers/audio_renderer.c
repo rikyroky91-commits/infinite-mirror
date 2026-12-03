@@ -43,6 +43,46 @@ static gboolean sync = FALSE;
 static gboolean audio_rtp = FALSE;
 static gdouble volume_level = 1.0;
 
+/* Infinite Mirror: small jitter buffer for mirroring audio when video is not synchronised
+ * ("Ultra" mode, -vsync no). Without it the sink runs with sync=false and plays each packet
+ * the instant it arrives, so any Wi-Fi hiccup empties the device buffer and the sound
+ * crackles. With it, packets keep the iPhone's own spacing (its timeline is continuous) and
+ * are played jb_target after their typical arrival time, so late packets up to that margin
+ * are absorbed. The anchor follows the fastest arrivals of each window, which also tracks
+ * the slow drift between the iPhone and PC clocks. */
+#define JB_WINDOW   (4 * GST_SECOND)
+#define JB_RESYNC   (20 * GST_MSECOND)
+static GstClockTime jb_target = 0;        /* 0 = off */
+static gboolean vjitter = FALSE;          /* mirroring (AAC) pipelines were built with it */
+static gboolean jitter = FALSE;           /* the current renderer uses it */
+static gboolean jb_anchored = FALSE;
+static gint64 jb_base = 0;                /* arrival - sender time of the fastest packets */
+static gint64 jb_win_min = 0;
+static gint64 jb_win_start = 0;
+
+void audio_renderer_set_jitter_buffer(unsigned int ms) {
+    jb_target = (GstClockTime) ms * GST_MSECOND;
+}
+
+/* per-second audio diagnostics for the GUI log */
+static unsigned int st_packets = 0, st_lost = 0, st_late = 0;
+static gint64 st_max_delay = 0;            /* worst arrival delay over the fastest packets */
+static unsigned short st_last_seq = 0;
+static gboolean st_have_seq = FALSE;
+
+void audio_renderer_take_stats(unsigned int *packets, unsigned int *lost, unsigned int *late, int *max_delay_ms) {
+    *packets = st_packets; *lost = st_lost; *late = st_late;
+    *max_delay_ms = (int) (st_max_delay / GST_MSECOND);
+    st_packets = st_lost = st_late = 0;
+    st_max_delay = 0;
+}
+
+static void jitter_reset(void) {
+    st_have_seq = FALSE;
+    jb_anchored = FALSE;
+    jb_win_start = 0;
+}
+
 typedef struct audio_renderer_s {
     GstElement *appsrc; 
     GstElement *pipeline;
@@ -182,6 +222,11 @@ void audio_renderer_init(logger_t *render_logger, const char* audiosink, const b
                 if (*video_sync) {
                     g_string_append (launch, " sync=true");
                     vsync = TRUE;
+                } else if (jb_target) {
+                    /* timestamps come from the jitter buffer, not from the iPhone clock */
+                    g_string_append (launch, " sync=true");
+                    vsync = FALSE;
+                    vjitter = TRUE;
                 } else {
                     g_string_append (launch, " sync=false");
                     vsync = FALSE;
@@ -252,6 +297,8 @@ void audio_renderer_stop() {
 
 static void get_renderer_type(unsigned char *ct, int *id) {
     render_audio = FALSE;
+    jitter = FALSE;
+    jitter_reset();
     *id = -1;
     for (int i = 0; i < NFORMATS; i++) {
         if (renderer_type[i]->ct == *ct) {
@@ -268,6 +315,7 @@ static void get_renderer_type(unsigned char *ct, int *id) {
             logger_log(logger, LOGGER_INFO, "*** GStreamer libav plugin feature avdec_aac is missing, cannot decode AAC audio");
         }
         sync = vsync;
+        jitter = vjitter;
         break;
     case 1:
         if (alac) {
@@ -326,6 +374,35 @@ void audio_renderer_render_buffer(unsigned char* data, int *data_len, unsigned s
     }
     if (data_len == 0 || renderer == NULL) return;
 
+    /* Infinite Mirror: the iPhone fills slots of the AAC-ELD stream that have no audio with
+     * 4-byte "no data" packets, also in the middle of playback. Dropping them removed 11 ms
+     * from the timeline each time, so the sink had to realign and the sound clicked. They
+     * are now played as an AAC-ELD frame of digital silence of the same length. */
+    int len = *data_len;
+    gboolean silence = (len == 4 && data[0] == 0x00 && data[1] == 0x68 && data[2] == 0x34 && data[3] == 0x00);
+    if (silence) {
+        if (renderer->ct != 8) return;
+        static unsigned char silent_eld[174];
+        if (silent_eld[0] == 0) {
+            /* encoded by FDK-AAC with the iPhone's configuration (ASC f8e85000: ELD, 44.1 kHz,
+             * stereo, 480 samples): 7 bytes of zero spectrum, then fill bytes */
+            static const unsigned char head[7] = {0x14, 0xa0, 0x02, 0xa8, 0x00, 0xa1, 0x0a};
+            memset(silent_eld, 0x5a, sizeof silent_eld);
+            memcpy(silent_eld, head, sizeof head);
+            silent_eld[sizeof silent_eld - 1] = 0x50;
+        }
+        data = silent_eld;
+        len = (int) sizeof silent_eld;
+    }
+
+    st_packets++;
+    if (st_have_seq) {
+        unsigned short step = (unsigned short) (*seqnum - st_last_seq);
+        if (step > 1 && step < 1000) st_lost += step - 1;    /* never arrived, not even resent */
+    }
+    st_last_seq = *seqnum;
+    st_have_seq = TRUE;
+
     /* all audio received seems to be either ct = 8 (AAC_ELD 44100/2 spf 460 ) AirPlay Mirror protocol *
      * or ct = 2 (ALAC 44100/16/2 spf 352) AirPlay protocol.                                           *
      * first byte data[0] of ALAC frame is 0x20,                                                       *
@@ -333,15 +410,45 @@ void audio_renderer_render_buffer(unsigned char* data, int *data_len, unsigned s
      *                   but is 0x80, 0x81 or 0x82: 0x100000(00,01,10) in ios9, ios10 devices          *
      * first byte of AAC_LC should be 0xff (ADTS) (but has never been  seen).                          */
     
-    buffer = gst_buffer_new_allocate(NULL, *data_len, NULL);
+    buffer = gst_buffer_new_allocate(NULL, len, NULL);
     g_assert(buffer != NULL);
     //g_print("audio latency %8.6f\n", (double) latency / SECOND_IN_NSECS);
     if (sync) {
         GST_BUFFER_PTS(buffer) = pts;
+    } else if (jitter) {
+        GstClock *clock = gst_system_clock_obtain();
+        gint64 now = (gint64) gst_clock_get_time(clock) - (gint64) gst_audio_pipeline_base_time;
+        gst_object_unref(clock);
+        gint64 sender = (gint64) *ntp_time;      /* iPhone timeline (constant offset is irrelevant) */
+        gint64 transit = now - sender;
+        if (!jb_anchored) {
+            jb_base = transit;
+            jb_anchored = TRUE;
+        }
+        if (!jb_win_start) {
+            jb_win_start = now;
+            jb_win_min = transit;
+        } else if (transit < jb_win_min) {
+            jb_win_min = transit;
+        }
+        if (now - jb_win_start >= (gint64) JB_WINDOW) {
+            /* re-anchor on the fastest packets of the window when the clocks have drifted
+             * (or the first packet was a slow one); small shifts are left alone */
+            if (jb_win_min > jb_base + (gint64) JB_RESYNC || jb_win_min < jb_base - (gint64) JB_RESYNC) {
+                jb_base = jb_win_min;
+            }
+            jb_win_start = now;
+            jb_win_min = transit;
+        }
+        gint64 delay = transit - jb_base;
+        if (delay > st_max_delay) st_max_delay = delay;
+        if (delay > (gint64) jb_target) st_late++;
+        gint64 play = sender + jb_base + (gint64) jb_target;
+        if (play > 0) GST_BUFFER_PTS(buffer) = (GstClockTime) play;
     }
-    gst_buffer_fill(buffer, 0, data, *data_len);
-    bool valid = false;
-    switch (renderer->ct){
+    gst_buffer_fill(buffer, 0, data, len);
+    bool valid = silence;    /* our own silent frame needs no check */
+    if (!silence) switch (renderer->ct){
     case 8: /*AAC-ELD*/
         switch (data[0]){
         case 0x8c:

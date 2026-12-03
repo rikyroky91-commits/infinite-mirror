@@ -318,6 +318,30 @@ static std::string FindHotspotIPv4() {
     return "";
 }
 
+// true if ip (IPv4, or IPv6 with an optional "%scope" suffix) belongs to the PC's hotspot adapter.
+// The iPhone may reach the receiver over IPv6 link-local on the hotspot, not only via 192.168.137.1.
+static bool IsHotspotAddress(std::string ip) {
+    size_t pct = ip.find('%');
+    if (pct != std::string::npos) ip.resize(pct);
+    ULONG len = 0;
+    const ULONG flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    GetAdaptersAddresses(AF_UNSPEC, flags, nullptr, nullptr, &len);
+    std::vector<BYTE> buf(len ? len : 1);
+    auto *list = (IP_ADAPTER_ADDRESSES *)buf.data();
+    if (GetAdaptersAddresses(AF_UNSPEC, flags, nullptr, list, &len) != NO_ERROR) return false;
+    for (auto *a = list; a; a = a->Next) {
+        if (a->OperStatus != IfOperStatusUp || !wcsstr(a->Description, L"Wi-Fi Direct Virtual")) continue;
+        for (auto *u = a->FirstUnicastAddress; u; u = u->Next) {
+            char s[64] = {0};
+            int fam = u->Address.lpSockaddr->sa_family;
+            const void *addr = fam == AF_INET ? (const void *)&((sockaddr_in *)u->Address.lpSockaddr)->sin_addr
+                                             : (const void *)&((sockaddr_in6 *)u->Address.lpSockaddr)->sin6_addr;
+            if (inet_ntop(fam, addr, s, sizeof s) && _stricmp(s, ip.c_str()) == 0) return true;
+        }
+    }
+    return false;
+}
+
 static void UpdateNetwork(bool log) {
     bool warn = false;
     std::wstring s = DescribeNetwork(&warn);
@@ -494,11 +518,16 @@ static std::wstring BuildArgs() {
     if (g.latency == 0) {
         a.push_back(L"-vsync"); a.push_back(L"no");  // no waiting on timestamps
         a.push_back(L"-lowlat");                     // keep only the newest decoded frame
+        // audio alone keeps 40 ms against Wi-Fi jitter (plus ~43 ms of sink latency):
+        // in tests this absorbed 45 ms stalls with no late samples, without crackling
+        a.push_back(L"-ajitter"); a.push_back(L"40");
     } else if (g.latency == 2) {
         a.push_back(L"-vsync"); a.push_back(std::to_wstring(g.bufferMs));  // delay audio by the same amount
     }
     if (!g.audio) { a.push_back(L"-as"); a.push_back(L"0"); }
-    else if (g.latency == 0) { a.push_back(L"-as"); a.push_back(L"wasapi2sink low-latency=true"); }
+    // Ultra: a 50 ms device buffer with 10 ms periods. "low-latency=true" (3 ms periods) made the
+    // timestamped audio realign about every 2 s in tests (7 discontinuities in 12 s, each a click).
+    else if (g.latency == 0) { a.push_back(L"-as"); a.push_back(L"wasapi2sink buffer-time=50000 latency-time=10000"); }
     if (g.usePin) {
         std::wstring pin;
         for (wchar_t c : g.pin) if (c >= L'0' && c <= L'9') pin += c;
@@ -754,7 +783,7 @@ static void HandleLine(const std::string &line) {
     if (line.rfind("Local : ", 0) == 0 && gHotspotOn) {
         std::string ip = line.substr(8);
         while (!ip.empty() && (ip.back() == ' ' || ip.back() == '\r')) ip.pop_back();
-        if (!gHotspotIp.empty() && ip == gHotspotIp) {
+        if ((!gHotspotIp.empty() && ip == gHotspotIp) || IsHotspotAddress(ip)) {
             SetText(CTL_ST_NET, L"Diretta ✓ iPhone collegato all'hotspot del PC");
             AppendLog(L"[hotspot] collegamento diretto attivo: niente router in mezzo");
         } else {

@@ -395,6 +395,14 @@ static uint64_t rtp_time_to_client_ntp(raop_rtp_t *raop_rtp,  uint32_t rtp32) {
     }
 }
 
+/* Infinite Mirror: "no data" packets the iPhone sent inside the audio stream (diagnostics) */
+static unsigned int raop_rtp_stat_nodata = 0;
+unsigned int raop_rtp_take_nodata(void) {
+    unsigned int n = raop_rtp_stat_nodata;
+    raop_rtp_stat_nodata = 0;
+    return n;
+}
+
 static THREAD_RETVAL
 raop_rtp_thread_udp(void *arg)
 {
@@ -417,6 +425,8 @@ raop_rtp_thread_udp(void *arg)
     raop_rtp->ntp_start_time = raop_ntp_get_local_time();
 
     int no_resend = (raop_rtp->control_rport == 0); /* true when control_rport is not set */
+    logger_log(raop_rtp->logger, LOGGER_INFO, "[audio] richieste di reinvio dei pacchetti persi: %s",
+               no_resend ? "non disponibili" : "attive");
 
     logger_log(raop_rtp->logger, LOGGER_DEBUG, "raop_rtp start_time = %8.6f (raop_rtp audio)",
                ((double) raop_rtp->ntp_start_time) / SEC);
@@ -643,8 +653,13 @@ raop_rtp_thread_udp(void *arg)
 
                 while ((payload = raop_buffer_dequeue(raop_rtp->buffer, &payload_size, &rtp_timestamp, &seqnum, no_resend))) {
                     if (payload_size == 4 && memcmp(payload, no_data_marker, 4) == 0) {
-                        free (payload);
-                        continue;
+                        raop_rtp_stat_nodata++;
+                        /* Infinite Mirror: in AAC-ELD mirroring the slot is passed on, and the
+                         * renderer plays silence of the same length (keeps the timeline whole) */
+                        if (raop_rtp->ct != 8) {
+                            free (payload);
+                            continue;
+                        }
                     }
                     audio_decode_struct audio_data; 
                     audio_data.rtp_time = rtp_timestamp;

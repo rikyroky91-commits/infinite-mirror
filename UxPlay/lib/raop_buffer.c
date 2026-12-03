@@ -62,7 +62,29 @@ struct raop_buffer_s {
 
     /* RTP buffer entries */
     raop_buffer_entry_t entries[RAOP_BUFFER_LENGTH];
+
+    /* Infinite Mirror: last audio payload handed out, repeated to conceal a lost packet */
+    void *last_payload;
+    unsigned int last_size;
+    uint32_t last_ts;
+    uint32_t last_step;    /* rtp timestamp step between packets (480 for AAC-ELD) */
+    int have_last;
 };
+
+/* Infinite Mirror: without resends (screen mirroring) a missing packet used to be skipped at
+ * once, so a packet that was merely reordered on Wi-Fi was thrown away when it arrived, and
+ * every gap shortened the audio and made the output click. Now a hole waits until
+ * REORDER_WAIT later packets are present (about 33 ms for AAC-ELD), then it is filled with
+ * a repeat of the previous packet, which keeps the timeline continuous. */
+#define REORDER_WAIT 3
+static unsigned int stat_concealed = 0;    /* holes filled with a repeat */
+static unsigned int stat_reordered = 0;    /* holes filled late by the real packet */
+static unsigned int stat_too_late = 0;     /* packets arriving after their slot was concealed */
+
+void raop_buffer_take_stats(unsigned int *concealed, unsigned int *reordered, unsigned int *too_late) {
+    *concealed = stat_concealed; *reordered = stat_reordered; *too_late = stat_too_late;
+    stat_concealed = stat_reordered = stat_too_late = 0;
+}
 
 raop_buffer_t *
 raop_buffer_init(logger_t *logger,
@@ -101,6 +123,7 @@ raop_buffer_destroy(raop_buffer_t *raop_buffer)
     }
 
     if (raop_buffer) {
+        free(raop_buffer->last_payload);
         aes_cbc_destroy(raop_buffer->aes_ctx);
         free(raop_buffer);
     }
@@ -188,7 +211,13 @@ raop_buffer_enqueue(raop_buffer_t *raop_buffer, unsigned char *data, unsigned sh
 
     /* If this packet is too late, just skip it */
     if (!raop_buffer->is_empty && seqnum_cmp(seqnum, raop_buffer->first_seqnum) < 0) {
+        stat_too_late++;
         return 0;
+    }
+    /* a packet filling a hole that is still waiting: it arrived out of order */
+    if (!raop_buffer->is_empty && seqnum_cmp(seqnum, raop_buffer->last_seqnum) < 0 &&
+        !raop_buffer->entries[seqnum % RAOP_BUFFER_LENGTH].filled) {
+        stat_reordered++;
     }
 
     /* Check that there is always space in the buffer, otherwise flush */
@@ -244,7 +273,27 @@ raop_buffer_dequeue(raop_buffer_t *raop_buffer, unsigned int *length, uint32_t *
     /* Get the first buffer entry for inspection */
     raop_buffer_entry_t *entry = &raop_buffer->entries[raop_buffer->first_seqnum % RAOP_BUFFER_LENGTH];
     if (no_resend) {
-        /* If we do no resends, always return the first entry */
+        if (!entry->filled) {
+            /* give a reordered packet a short chance to arrive */
+            if (entry_count <= REORDER_WAIT) {
+                return NULL;
+            }
+            unsigned short hole = raop_buffer->first_seqnum;
+            raop_buffer->first_seqnum += 1;
+            if (!raop_buffer->have_last) {
+                return NULL;
+            }
+            /* conceal: repeat the previous payload one packet later on the timeline */
+            void *copy = malloc(raop_buffer->last_size);
+            if (!copy) return NULL;
+            memcpy(copy, raop_buffer->last_payload, raop_buffer->last_size);
+            raop_buffer->last_ts += raop_buffer->last_step;
+            *rtp_timestamp = raop_buffer->last_ts;
+            *seqnum = hole;
+            *length = raop_buffer->last_size;
+            stat_concealed++;
+            return copy;
+        }
     } else if (!entry->filled) {
         /* Check how much we have space left in the buffer */
         if (entry_count < RAOP_BUFFER_LENGTH) {
@@ -268,6 +317,23 @@ raop_buffer_dequeue(raop_buffer_t *raop_buffer, unsigned int *length, uint32_t *
     entry->payload_size = 0;
     void* data = entry->payload_data;
     entry->payload_data = NULL;
+
+    /* remember real audio payloads (not the 4-byte "no data" markers) for concealment */
+    if (data && *length > 4) {
+        void *keep = realloc(raop_buffer->last_payload, *length);
+        if (keep) {
+            if (raop_buffer->have_last) {
+                uint32_t step = *rtp_timestamp - raop_buffer->last_ts;
+                if (step > 0 && step <= 4096) raop_buffer->last_step = step;
+            }
+            memcpy(keep, data, *length);
+            raop_buffer->last_payload = keep;
+            raop_buffer->last_size = *length;
+            raop_buffer->last_ts = *rtp_timestamp;
+            if (!raop_buffer->last_step) raop_buffer->last_step = 480;
+            raop_buffer->have_last = 1;
+        }
+    }
     return data;
 }
 
@@ -303,6 +369,7 @@ void raop_buffer_flush(raop_buffer_t *raop_buffer, int next_seq) {
         }
         raop_buffer->entries[i].filled = 0;
     }
+    raop_buffer->have_last = 0;
     if (next_seq < 0 || next_seq > 0xffff) {
         raop_buffer->is_empty = 1;
     } else {

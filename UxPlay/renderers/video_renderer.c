@@ -338,9 +338,13 @@ static void attach_caps_reporter (GstElement *pipeline) {
         /* H.264 decoders: output every picture at once instead of waiting for a full DPB.
          * The iPhone's stream does not declare its reorder depth, so the default ("auto"/strict)
          * held ~15 pictures: 250 ms at 60 fps and many seconds when the screen is still.
-         * Screen mirroring uses no B-frames, so immediate output is safe. */
+         * "normal" still waited for the DPB to fill with reference pictures (all P-frames are
+         * references), so pictures came out 2-4 frames late and in bursts that overran the
+         * low-latency queue (~3 dropped frames every second). "flexible" outputs a picture
+         * as soon as its POC follows the last one (step <= 2), i.e. immediately for a
+         * mirroring stream, which has no B-frames. */
         if (g_object_class_find_property(G_OBJECT_GET_CLASS(element), "compliance")) {
-            gst_util_set_object_arg(G_OBJECT(element), "compliance", "normal");
+            gst_util_set_object_arg(G_OBJECT(element), "compliance", "flexible");
         }
         if (g_str_has_suffix(fname, "parse")) {
             /* what the iPhone actually sends: codec, profile (main-10 = 10 bit), size, colorimetry */

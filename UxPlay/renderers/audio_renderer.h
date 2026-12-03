@@ -34,6 +34,11 @@ extern "C" {
 
 bool gstreamer_init();
 void audio_renderer_init(logger_t *logger, const char* audiosink, const bool *audio_sync, const bool *video_sync, const char *artp_pipeline);
+/* Infinite Mirror: jitter buffer (ms) for mirroring audio when video is unsynchronised; call before init */
+void audio_renderer_set_jitter_buffer(unsigned int ms);
+/* Infinite Mirror: audio packets, lost packets, late packets (beyond the jitter buffer) and worst
+ * arrival delay since the previous call */
+void audio_renderer_take_stats(unsigned int *packets, unsigned int *lost, unsigned int *late, int *max_delay_ms);
 void audio_renderer_start(unsigned char* compression_type);
 void audio_renderer_stop();
 void audio_renderer_render_buffer(unsigned char* data, int *data_len, unsigned short *seqnum, uint64_t *ntp_time);
