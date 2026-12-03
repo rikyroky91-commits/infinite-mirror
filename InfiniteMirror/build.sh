@@ -1,4 +1,4 @@
-﻿#!/bin/bash
+#!/bin/bash
 # Builds Infinite Mirror and assembles a portable folder (no MSYS2 needed to run it).
 # Run inside an MSYS2 UCRT64 shell from this directory.
 set -euo pipefail
@@ -13,8 +13,11 @@ echo "== build UxPlay core"
 # (re)configure when the build folder is missing or was created in another location
 if [ ! -f "$UXPLAY_BUILD/build.ninja" ] || ! grep -q "$(cd ../UxPlay && pwd -W 2>/dev/null || pwd)" "$UXPLAY_BUILD/CMakeCache.txt" 2>/dev/null; then
     rm -rf "$UXPLAY_BUILD"
-    cmake -S ../UxPlay -B "$UXPLAY_BUILD" -G Ninja
 fi
+# strip this machine's folder names from the paths the compiler embeds (assert messages)
+ROOT="$(cd .. && pwd -W 2>/dev/null || pwd)"
+PREFIX_MAP="-ffile-prefix-map=$ROOT/= -ffile-prefix-map=$(cd .. && pwd)/="
+cmake -S ../UxPlay -B "$UXPLAY_BUILD" -G Ninja -DCMAKE_C_FLAGS="$PREFIX_MAP" -DCMAKE_CXX_FLAGS="$PREFIX_MAP" > /dev/null
 ninja -C "$UXPLAY_BUILD"
 
 echo "== build GUI"
