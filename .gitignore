@@ -1,0 +1,18 @@
+# build outputs
+InfiniteMirror/obj/
+InfiniteMirror/dist/
+UxPlay/build/
+UxPlay/cmake.log
+
+# local test media and logs
+test/
+*.h265
+*.h264
+log*.txt
+
+# never commit receiver identities or registered clients
+*.pem
+register.txt
+
+# old build folder from before the rename (not part of the project)
+AirPlayPC/

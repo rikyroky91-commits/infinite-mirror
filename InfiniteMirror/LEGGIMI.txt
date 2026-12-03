@@ -1,0 +1,64 @@
+Infinite Mirror — ricevitore AirPlay per Windows
+===========================================
+
+AVVIO
+1. Apri InfiniteMirror.exe (la cartella può stare dove vuoi, non serve installare nulla).
+2. La prima volta premi "Sblocca nel firewall (una volta)" e conferma la richiesta di Windows.
+   In alternativa, quando Windows Firewall chiede di consentire "uxplay", scegli le reti PRIVATE.
+   Se il firewall lo blocca, l'iPhone non vedrà il PC.
+3. Premi "Avvia ricevitore".
+4. Sull'iPhone: Centro di Controllo → Duplica schermo → scegli il nome impostato.
+   iPhone e PC devono essere sulla stessa rete Wi-Fi.
+   Nella finestra video: Alt+Invio = schermo intero.
+
+IMPOSTAZIONI
+- Risoluzione / FPS: vengono annunciate all'iPhone, che si adegua. 1440p e 4K richiedono H.265.
+- Codec: con "H.265 + H.264" l'iPhone sceglie; gli iPhone recenti usano H.265 sopra il 1080p.
+- Decodifica: "GPU Direct3D 12" decodifica e mostra il video interamente sulla scheda video
+  (nessuna copia verso la CPU). Se hai problemi prova "GPU Direct3D 11".
+- HDR 10-bit: lo schermo usa una superficie a 10 bit e il percorso resta a 10 bit/HDR10 (PQ).
+  Funziona solo se l'iPhone INVIA HDR: nel pannello "Stato" la riga HDR ti dice cosa arriva davvero.
+  Per vederlo serve anche "Usa HDR" attivo in Impostazioni Windows → Schermo.
+- Latenza:
+    Ultra        – ogni fotogramma va a schermo appena decodificato; se lo schermo è più lento tiene
+                   solo il più recente (mai ritardo accumulato). Priorità alta, audio WASAPI a bassa
+                   latenza, non sincronizzato al video. Ideale a 720p/1080p.
+    Sincronizzata – audio e video allineati (predefinita)
+    Fluida       – buffer regolabile 50–500 ms contro gli scatti su Wi-Fi instabile (audio ritardato uguale)
+- Diagnostica (pannello Stato):
+    Rete PC    – cavo o Wi-Fi, banda e segnale. Il 2,4 GHz è la causa più comune di scatti.
+    iPhone→PC  – tempo da quando l'iPhone cattura un fotogramma a quando arriva al PC:
+                 "normale" è il valore tipico, "picco" quanto è arrivato in ritardo il fotogramma
+                 peggiore dell'ultimo secondo. Picchi alti (⚠) = blocco nella rete o nell'iPhone.
+    Ritardo PC – (solo Ultra) tempo che il PC impiega a decodificare e mostrare il fotogramma.
+                 Valori alti (⚠) = problema del PC.
+    Scartati   – (solo Ultra) fotogrammi vecchi saltati per non accumulare ritardo.
+- Il log completo viene salvato in %LOCALAPPDATA%\InfiniteMirror\log.txt (riscritto a ogni avvio).
+- Il ritardo minimo totale dipende anche dall'iPhone, che codifica e invia: tipicamente 80–150 ms.
+
+FINESTRA VIDEO E SCORCIATOIE (con la finestra video in primo piano)
+    F11, doppio clic o Alt+Invio – schermo intero sì/no      Esc – esci dallo schermo intero
+    F1  – statistiche in sovrimpressione (FPS, bitrate, ritardi, fotogrammi scartati)
+    F2  – cambia adattamento:
+          Adatta  = immagine intera con bande nere
+          Riempi  = riempie la finestra tagliando i bordi
+          Stira   = riempie deformando
+  Adattamento, statistiche e schermo intero si cambiano anche dall'app mentre il ricevitore è acceso.
+  In modalità Ultra lo schermo intero riduce ancora un po' il ritardo.
+
+MODALITÀ DIRETTA (HOTSPOT DEL PC)
+  Il vero collegamento diretto di AirPlay (AWDL) esiste solo sui dispositivi Apple. L'equivalente su
+  Windows è l'Hotspot mobile: il PC crea una propria rete Wi-Fi e l'iPhone si collega direttamente
+  al PC, senza passare dal router. Premi "Modalità diretta (hotspot PC)": l'app attiva l'hotspot
+  (a 5 GHz se possibile), riavvia il ricevitore e ti mostra nome rete e password da usare sull'iPhone.
+  L'iPhone resta su Internet attraverso la connessione del PC. Serve una scheda Wi-Fi nel PC.
+- Bitrate: in AirPlay lo decide l'iPhone, il ricevitore non può imporlo. Il pannello "Stato" mostra
+  quello reale. Si influenza con risoluzione, FPS e qualità del Wi-Fi (meglio 5 GHz).
+
+FILE
+Impostazioni, identità del ricevitore e PIN registrati: %LOCALAPPDATA%\InfiniteMirror
+
+LICENZE
+Il ricevitore (uxplay.exe) è UxPlay 1.74 (https://github.com/FDH2/UxPlay), licenza GPL-3.0,
+con le modifiche contenute in uxplay-modifiche.diff. Le librerie video/audio sono GStreamer e FFmpeg (LGPL).
+"AirPlay" è un marchio di Apple Inc.; questo programma non è affiliato ad Apple.
