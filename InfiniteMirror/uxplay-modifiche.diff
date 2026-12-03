@@ -4301,7 +4301,7 @@
 +}
 --- a/renderers/video_renderer.c
 +++ b/renderers/video_renderer.c
-@@ -1,1240 +1,1417 @@
+@@ -1,1240 +1,1441 @@
 -/**
 - * RPiPlay - An open-source AirPlay mirroring server for Raspberry Pi
 - * Copyright (C) 2019 Florian Draschbacher
@@ -5825,6 +5825,23 @@
 +    g_mutex_unlock(&gui_lock);
 +}
 +
++/* fit / fill / stretch in one step. Fill = draw over the whole window (no aspect ratio) and scale back
++ * to the right proportions; the overflowing axis is cropped by the window. All three values are
++ * applied before one single redraw, so no intermediate (distorted) picture is ever shown. */
++void video_renderer_gui_set_aspect (gboolean keep_aspect, double scale_x, double scale_y) {
++    g_mutex_lock(&gui_lock);
++    for (int i = 0; i < NCODECS; i++) {
++        GstElement *sink = gui_sinks[i];
++        if (!sink || !g_object_class_find_property(G_OBJECT_GET_CLASS(sink), "scale-x")) continue;
++        gboolean has_redraw = g_object_class_find_property(G_OBJECT_GET_CLASS(sink), "redraw-on-update") != NULL;
++        if (has_redraw) g_object_set(sink, "redraw-on-update", FALSE, NULL);
++        g_object_set(sink, "force-aspect-ratio", keep_aspect, "scale-x", (gfloat) scale_x, NULL);
++        if (has_redraw) g_object_set(sink, "redraw-on-update", TRUE, NULL);
++        g_object_set(sink, "scale-y", (gfloat) scale_y, NULL);  /* last change: triggers the redraw */
++    }
++    g_mutex_unlock(&gui_lock);
++}
++
 +/* key presses / double clicks in the video window, forwarded to the GUI as "@@KEY <name>" */
 +static GstPadProbeReturn report_navigation (GstPad *pad, GstPadProbeInfo *info, gpointer user_data) {
 +    GstEvent *event = GST_PAD_PROBE_INFO_EVENT(info);
@@ -5862,6 +5879,13 @@
 +        const gchar *fname = factory ? gst_plugin_feature_get_name(GST_PLUGIN_FEATURE(factory)) : "";
 +        GstPad *pad = NULL;
 +        const char *tag = NULL;
++        /* H.264 decoders: output every picture at once instead of waiting for a full DPB.
++         * The iPhone's stream does not declare its reorder depth, so the default ("auto"/strict)
++         * held ~15 pictures: 250 ms at 60 fps and many seconds when the screen is still.
++         * Screen mirroring uses no B-frames, so immediate output is safe. */
++        if (g_object_class_find_property(G_OBJECT_GET_CLASS(element), "compliance")) {
++            gst_util_set_object_arg(G_OBJECT(element), "compliance", "normal");
++        }
 +        if (g_str_has_suffix(fname, "parse")) {
 +            /* what the iPhone actually sends: codec, profile (main-10 = 10 bit), size, colorimetry */
 +            pad = gst_element_get_static_pad(element, "src");
@@ -6961,7 +6985,7 @@
 +}
 --- a/renderers/video_renderer.h
 +++ b/renderers/video_renderer.h
-@@ -1,93 +1,98 @@
+@@ -1,93 +1,99 @@
 -/**
 - * RPiPlay - An open-source AirPlay mirroring server for Raspberry Pi
 - * Copyright (C) 2019 Florian Draschbacher
@@ -7122,6 +7146,7 @@
 +unsigned int video_renderer_take_dropped_frames (void);
 +int video_renderer_take_pc_delay_ms (void);
 +void video_renderer_gui_set_sink_property (const char *name, const char *value);
++void video_renderer_gui_set_aspect (gboolean keep_aspect, double scale_x, double scale_y);
 +void video_renderer_start ();
 +void video_renderer_stop ();
 +void video_renderer_set_device_model(const char *model, const char *name);
@@ -7155,7 +7180,7 @@
 +
 --- a/uxplay.cpp
 +++ b/uxplay.cpp
-@@ -1,3888 +1,3979 @@
+@@ -1,3888 +1,3983 @@
 -/**
 - * RPiPlay - An open-source AirPlay mirroring server for Raspberry Pi
 - * Copyright (C) 2019 Florian Draschbacher
@@ -13935,7 +13960,11 @@
 +    char line[512];
 +    while (fgets(line, sizeof(line), stdin)) {
 +        line[strcspn(line, "\r\n")] = '\0';
-+        if (strncmp(line, "prop ", 5) == 0) {
++        int keep = 1;
++        double sx = 1.0, sy = 1.0;
++        if (sscanf(line, "aspect %d %lf %lf", &keep, &sx, &sy) == 3) {
++            video_renderer_gui_set_aspect(keep ? TRUE : FALSE, sx, sy);
++        } else if (strncmp(line, "prop ", 5) == 0) {
 +            char *name = line + 5;
 +            char *value = strchr(name, ' ');
 +            if (value) {

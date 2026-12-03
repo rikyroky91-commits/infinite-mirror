@@ -65,6 +65,7 @@ void video_renderer_set_gui_options (bool report_stream_info, bool low_latency);
 unsigned int video_renderer_take_dropped_frames (void);
 int video_renderer_take_pc_delay_ms (void);
 void video_renderer_gui_set_sink_property (const char *name, const char *value);
+void video_renderer_gui_set_aspect (gboolean keep_aspect, double scale_x, double scale_y);
 void video_renderer_start ();
 void video_renderer_stop ();
 void video_renderer_set_device_model(const char *model, const char *name);

@@ -2889,7 +2889,11 @@ static void *gui_command_thread (void *arg) {
     char line[512];
     while (fgets(line, sizeof(line), stdin)) {
         line[strcspn(line, "\r\n")] = '\0';
-        if (strncmp(line, "prop ", 5) == 0) {
+        int keep = 1;
+        double sx = 1.0, sy = 1.0;
+        if (sscanf(line, "aspect %d %lf %lf", &keep, &sx, &sy) == 3) {
+            video_renderer_gui_set_aspect(keep ? TRUE : FALSE, sx, sy);
+        } else if (strncmp(line, "prop ", 5) == 0) {
             char *name = line + 5;
             char *value = strchr(name, ' ');
             if (value) {

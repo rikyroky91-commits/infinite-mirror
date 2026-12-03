@@ -40,6 +40,7 @@ enum {
 #define WM_APP_LINE    (WM_APP + 1)
 #define WM_APP_EXIT    (WM_APP + 2)
 #define WM_APP_HOTSPOT (WM_APP + 3)
+#define WM_APP_HOTKEY  (WM_APP + 4)
 #define NET_TIMER   1
 #define VIDEO_TIMER 2
 
@@ -79,7 +80,7 @@ static bool running = false;
 static std::vector<double> gRecentNetMins;  // per-second best iPhone->PC delay, last ~30 s
 static FILE *gLogFile = nullptr;            // %LOCALAPPDATA%\InfiniteMirror\log.txt, rewritten at each start
 static int gVideoW = 0, gVideoH = 0;        // size of the stream the iPhone sends
-static double gAppliedZoom = 1.0;
+
 static std::wstring gOsdText;
 static bool gHotspotOn = false;
 static bool gHotspotBusy = false;
@@ -344,25 +345,33 @@ static HWND FindVideoWindow() {
     return c.best;
 }
 
-// Riempi = zoom the fitted picture until it covers the window (edges are cropped)
-static double FillZoom(HWND video) {
-    if (!video || gVideoW <= 0 || gVideoH <= 0) return 1.0;
-    RECT r; GetClientRect(video, &r);
-    double ww = r.right - r.left, wh = r.bottom - r.top;
-    if (ww <= 0 || wh <= 0) return 1.0;
-    double sx = ww / gVideoW, sy = wh / gVideoH;
-    return std::max(sx, sy) / std::min(sx, sy);
-}
-
+// Fit = keep proportions (black bars). Stretch = cover the window, distorted.
+// Fill = cover the window (no aspect) and scale back to the right proportions: the axis that
+// overflows is cropped by the window. A scale with aspect kept would only zoom *inside* the
+// black-bar rectangle, which is what produced the wrong, still-letterboxed picture before.
+static std::string gAppliedAspect;
 static void ApplyAspect(bool force) {
     if (!running) return;
-    double zoom = g.aspect == 1 ? FillZoom(FindVideoWindow()) : 1.0;
-    if (!force && fabs(zoom - gAppliedZoom) < 0.005) return;
-    char b[64];
-    SendCmd(g.aspect == 2 ? "prop force-aspect-ratio false" : "prop force-aspect-ratio true");
-    snprintf(b, sizeof b, "prop scale-x %.4f", zoom); SendCmd(b);
-    snprintf(b, sizeof b, "prop scale-y %.4f", zoom); SendCmd(b);
-    gAppliedZoom = zoom;
+    int keep = g.aspect == 0;
+    double sx = 1.0, sy = 1.0;
+    if (g.aspect == 1) {
+        HWND video = FindVideoWindow();
+        RECT r = {};
+        if (video) GetClientRect(video, &r);
+        double W = r.right, H = r.bottom;
+        if (W > 0 && H > 0 && gVideoW > 0 && gVideoH > 0) {
+            double s = std::max(W / gVideoW, H / gVideoH);
+            sx = gVideoW * s / W;
+            sy = gVideoH * s / H;
+        } else {
+            keep = 1;  // window or video size not known yet: fit for now, the timer retries
+        }
+    }
+    char b[80];
+    snprintf(b, sizeof b, "aspect %d %.4f %.4f", keep, sx, sy);
+    if (!force && gAppliedAspect == b) return;
+    SendCmd(b);  // one command: the receiver applies it with a single redraw
+    gAppliedAspect = b;
 }
 
 static void UpdateOsd() {
@@ -406,14 +415,43 @@ static void SetOsd(bool on) {
     UpdateOsd();
 }
 
-// keys pressed inside the video window (forwarded by uxplay as "@@KEY <name>")
+// events from the video window (forwarded by uxplay as "@@KEY <name>"): only the double click is
+// used. Keys are caught by the keyboard hook below, which works whatever the video window reports.
 static void HandleKey(const std::string &k) {
-    std::string key = k;
-    std::transform(key.begin(), key.end(), key.begin(), ::tolower);
-    if (key == "f11" || key == "doubleclick" || key == "f") SendCmd("prop fullscreen toggle");
-    else if (key == "escape" || key == "esc") SendCmd("prop fullscreen false");
-    else if (key == "f1" || key == "tab" || key == "s") SetOsd(!g.osd);
-    else if (key == "f2" || key == "a") SetAspect(g.aspect + 1);
+    if (k == "DoubleClick") SendCmd("prop fullscreen toggle");
+}
+
+// Shortcuts: F11 full screen, Esc leave full screen, F1 statistics, F2 fit mode.
+// Active while the video window or this app is in front. A low-level hook is used because the
+// Direct3D video window does not reliably forward function keys.
+static HHOOK gKbHook = nullptr;
+static bool gKeyHeld[256];
+static LRESULT CALLBACK KeyboardHook(int code, WPARAM wp, LPARAM lp) {
+    if (code == HC_ACTION && running) {
+        const KBDLLHOOKSTRUCT *k = (const KBDLLHOOKSTRUCT *)lp;
+        DWORD vk = k->vkCode & 0xff;
+        bool down = (wp == WM_KEYDOWN || wp == WM_SYSKEYDOWN);
+        if (vk == VK_F11 || vk == VK_F1 || vk == VK_F2 || vk == VK_ESCAPE) {
+            DWORD pid = 0;
+            GetWindowThreadProcessId(GetForegroundWindow(), &pid);
+            bool onVideo = pid == child.dwProcessId;
+            bool onApp = pid == GetCurrentProcessId();
+            if (onVideo || (onApp && vk != VK_ESCAPE)) {
+                if (down && !gKeyHeld[vk]) PostMessageW(hMain, WM_APP_HOTKEY, vk, 0);  // ignore auto-repeat
+                gKeyHeld[vk] = down;
+                return 1;  // handled: don't pass it on
+            }
+        }
+        if (!down) gKeyHeld[vk] = false;
+    }
+    return CallNextHookEx(gKbHook, code, wp, lp);
+}
+
+static void HandleHotkey(DWORD vk) {
+    if (vk == VK_F11) SendCmd("prop fullscreen toggle");
+    else if (vk == VK_ESCAPE) SendCmd("prop fullscreen false");
+    else if (vk == VK_F1) SetOsd(!g.osd);
+    else if (vk == VK_F2) SetAspect(g.aspect + 1);
 }
 
 // ------------------------------------------------------------------ receiver process
@@ -568,7 +606,7 @@ static void StartReceiver() {
     ResumeThread(child.hThread);
     CreateThread(nullptr, 0, ReaderThread, nullptr, 0, nullptr);
     running = true;
-    gAppliedZoom = 1.0;
+    gAppliedAspect.clear();
     SetSettingsEnabled(false);
     ResetStatus(L"In attesa dell'iPhone…");
     UpdateNetwork(true);
@@ -1041,6 +1079,9 @@ static LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
         delete s;
         return 0;
     }
+    case WM_APP_HOTKEY:
+        HandleHotkey((DWORD)wp);
+        return 0;
     case WM_APP_HOTSPOT: {
         std::string *s = (std::string *)lp;
         HotspotResult(*s, wp != 0);
@@ -1169,6 +1210,8 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int show) {
                             nullptr, nullptr, hi, nullptr);
     BuildUi();
     ShowWindow(hMain, show);
+    gKbHook = SetWindowsHookExW(WH_KEYBOARD_LL, KeyboardHook, hi, 0);
+    if (!gKbHook) AppendLog(L"Attenzione: scorciatoie da tastiera non disponibili (errore " + std::to_wstring(GetLastError()) + L")");
     gHotspotBusy = true;  // read the current hotspot state in the background
     CreateThread(nullptr, 0, HotspotThread, (LPVOID)L"status", 0, nullptr);
 
