@@ -1,5 +1,5 @@
-Infinite Mirror — ricevitore AirPlay per Windows
-===========================================
+Infinite Mirror — iPhone/iPad (AirPlay) e Nintendo Switch su Windows
+====================================================================
 
 AVVIO
 1. Apri InfiniteMirror.exe (la cartella può stare dove vuoi, non serve installare nulla).
@@ -19,6 +19,35 @@ IMPOSTAZIONI
 - HDR 10-bit: lo schermo usa una superficie a 10 bit e il percorso resta a 10 bit/HDR10 (PQ).
   Funziona solo se l'iPhone INVIA HDR: nel pannello "Stato" la riga HDR ti dice cosa arriva davvero.
   Per vederlo serve anche "Usa HDR" attivo in Impostazioni Windows → Schermo.
+- Upscaling AMD FSR 1 / Frame generation FSR 3 (iPhone e Switch, solo con "GPU Direct3D 12", non con HDR):
+  il video viene mostrato da una finestra DirectX 12 di Infinite Mirror che applica AMD FidelityFX.
+    Upscaling FSR 1  – quando la finestra (o lo schermo intero) è più grande del video, lo ingrandisce
+                       con FSR 1 (EASU) e lo rende più nitido (RCAS) invece del normale ingrandimento.
+                       Lavora sul singolo fotogramma, quindi è adatto al video; FSR 2/3 "upscaling"
+                       invece richiede i vettori di movimento di un gioco e su un video lascerebbe scie.
+    Frame gen. FSR 3 – inserisce un fotogramma generato tra ogni coppia di fotogrammi reali (x2):
+                       30 FPS su schermo a 60 Hz diventano 60, 60 FPS su schermo a 120 Hz diventano 120.
+                       Si attiva da sola solo quando lo schermo va almeno a 1,7 volte gli FPS del
+                       video (altrimenti resta in pausa e il log lo spiega). Su uno schermo a 60 Hz
+                       quindi lavora con i giochi a 30 FPS, non con quelli a 60. Aggiunge circa un fotogramma reale
+                       di ritardo (≈33 ms a 30 FPS, ≈17 ms a 60 FPS): per i giochi veloci valuta tu.
+                       Su una grafica integrata (es. Intel UHD) a schermo intero può non tenere il
+                       passo e perdere fotogrammi reali: il log lo segnala; in quel caso spegni FSR 1
+                       (F3) o usa una finestra più piccola.
+                       Funziona su qualsiasi scheda video DirectX 12 (AMD, NVIDIA, Intel); i due file
+                       amd_fidelityfx_*.dll devono restare accanto a uxplay.exe.
+  Con la frame generation attiva la riga FPS mostra "reali → mostrati", per esempio "30 → 60 (FSR 3)".
+  Si accendono e spengono anche mentre guardi: F3 = upscaling, F4 = frame generation. Per qualche
+  secondo compare in sovrimpressione il loro stato (acceso, attivo, in pausa e perché).
+  Con "GPU Direct3D 12" e HDR spento il video usa sempre questa finestra, anche con FSR spento.
+- DLSS 5… (configuratore): Infinite Mirror non include file NVIDIA. Ognuno sceglie il proprio
+  nvngx_dlssnr.dll (DLSS 5 Neural Rendering) con "Scegli file…": viene copiato in
+  %LOCALAPPDATA%\InfiniteMirror\dlss, solo per il tuo utente di Windows. Il configuratore mostra la
+  scheda video (DLSS richiede una NVIDIA RTX), la versione del file e la sua firma digitale
+  (originale NVIDIA, non firmato o modificato). "Apri cartella" apre la cartella, "Togli file" cancella
+  solo la copia di Infinite Mirror.
+  Il motore DLSS 5 non è ancora attivo: la funzione NGX di DLSS 5 non ha un'interfaccia pubblica
+  (NVIDIA non l'ha documentata nel suo SDK). Il file resta pronto per quando lo sarà.
 - Latenza:
     Ultra        – ogni fotogramma va a schermo appena decodificato; se lo schermo è più lento tiene
                    solo il più recente (mai ritardo accumulato). Priorità alta, audio WASAPI a bassa
@@ -43,6 +72,8 @@ FINESTRA VIDEO E SCORCIATOIE (con la finestra video in primo piano)
           Adatta  = immagine intera con bande nere
           Riempi  = riempie la finestra tagliando i bordi
           Stira   = riempie deformando
+    F3  – upscaling AMD FSR 1 sì/no        F4 – frame generation FSR 3 sì/no
+          (con "GPU Direct3D 12" e HDR spento)
   Adattamento, statistiche e schermo intero si cambiano anche dall'app mentre il ricevitore è acceso.
   In modalità Ultra lo schermo intero riduce ancora un po' il ritardo.
 
@@ -51,9 +82,34 @@ MODALITÀ DIRETTA (HOTSPOT DEL PC)
   Windows è l'Hotspot mobile: il PC crea una propria rete Wi-Fi e l'iPhone si collega direttamente
   al PC, senza passare dal router. Premi "Modalità diretta (hotspot PC)": l'app attiva l'hotspot
   (a 5 GHz se possibile), riavvia il ricevitore e ti mostra nome rete e password da usare sull'iPhone.
+  Con Sorgente "Nintendo Switch" l'hotspot viene invece impostato a 2,4 GHz: la Switch non vede
+  l'hotspot di Windows a 5 GHz. Se l'hotspot è già acceso a 5 GHz, disattiva e riattiva la modalità
+  diretta con la Switch scelta come sorgente.
   L'iPhone resta su Internet attraverso la connessione del PC. Serve una scheda Wi-Fi nel PC.
 - Bitrate: in AirPlay lo decide l'iPhone, il ricevitore non può imporlo. Il pannello "Stato" mostra
   quello reale. Si influenza con risoluzione, FPS e qualità del Wi-Fi (meglio 5 GHz).
+
+NINTENDO SWITCH (CONSOLE CON ATMOSPHÈRE)
+  Serve una Switch con firmware modificato Atmosphère e, sulla console, il modulo
+  Switch Frame Tap oppure NXBeam (compatibile) impostato in modalità Rete.
+  1. Nell'app scegli Sorgente → "Nintendo Switch (CFW, via rete)".
+  2. Lascia vuoto "IP della Switch": l'app la trova da sola (annuncio della console, poi ricerca
+     nella rete locale; ricorda l'ultimo indirizzo). Se non la trova scrivi l'IP della console
+     (Impostazioni di sistema → Internet sulla Switch).
+  3. Premi "Avvia (Switch)" e avvia un gioco sulla console.
+  - Video H.264 fino a 1920x1080, 60 FPS, SDR; audio 48 kHz stereo. Risoluzione, FPS e bitrate
+    li decide la console (impostazioni di Switch Frame Tap), quindi nell'app sono bloccati.
+  - La riga "Switch" del pannello Stato è il ritardo console→PC (normale/picco), misurato dall'età
+    dei fotogrammi che la console invia.
+  - 1080p con la console in mano: i giochi in modalità portatile disegnano a 720p. Con la console
+    nel dock (la trasmissione via rete funziona anche così) hai il 1080p nativo. In portatile, con
+    ReverseNX-RT: apri l'overlay (Ultrahand/Tesla) → ReverseNX-RT → Docked e salva per quel gioco;
+    da quel momento il gioco parte già in Docked e non devi più fare nulla. Quando l'app riceve
+    720p te lo ricorda una volta nel registro.
+  - Il collegamento USB arriverà in una versione successiva: per ora solo rete (meglio 5 GHz o
+    cavo per il PC; anche la modalità diretta/hotspot del PC funziona).
+  - Attenzione: usare il firmware modificato online espone al ban di Nintendo. Usalo offline o
+    con emuMMC e a tuo rischio.
 
 FILE
 Impostazioni, identità del ricevitore e PIN registrati: %LOCALAPPDATA%\InfiniteMirror
@@ -61,4 +117,10 @@ Impostazioni, identità del ricevitore e PIN registrati: %LOCALAPPDATA%\Infinite
 LICENZE
 Il ricevitore (uxplay.exe) è UxPlay 1.74 (https://github.com/FDH2/UxPlay), licenza GPL-3.0,
 con le modifiche contenute in uxplay-modifiche.diff. Le librerie video/audio sono GStreamer e FFmpeg (LGPL).
-"AirPlay" è un marchio di Apple Inc.; questo programma non è affiliato ad Apple.
+Il supporto alla Nintendo Switch parla il protocollo di rete di Switch Frame Tap (SFTR v2) con codice
+scritto da zero; Switch Frame Tap e NXBeam non sono inclusi e vanno installati sulla console.
+AMD FidelityFX FSR 1 e FSR 3 Frame Generation: © Advanced Micro Devices, licenza MIT
+(LICENSE-AMD-FSR1-MIT.txt, LICENSE-AMD-FidelityFX-MIT.txt); i file amd_fidelityfx_*.dll sono quelli
+firmati da AMD, non modificati.
+"AirPlay" è un marchio di Apple Inc., "Nintendo Switch" di Nintendo; questo programma non è affiliato
+né ad Apple né a Nintendo.

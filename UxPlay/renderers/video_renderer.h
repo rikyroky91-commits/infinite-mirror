@@ -64,6 +64,7 @@ void video_renderer_init (logger_t *logger, const char *server_name, videoflip_t
 void video_renderer_set_gui_options (bool report_stream_info, bool low_latency);
 unsigned int video_renderer_take_dropped_frames (void);
 int video_renderer_take_pc_delay_ms (void);
+bool video_renderer_window_was_closed (void);
 void video_renderer_gui_set_sink_property (const char *name, const char *value);
 void video_renderer_gui_set_aspect (gboolean keep_aspect, double scale_x, double scale_y);
 void video_renderer_start ();

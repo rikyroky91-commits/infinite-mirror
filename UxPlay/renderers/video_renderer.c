@@ -24,6 +24,9 @@
 #include <gst/gst.h>
 #include <gst/app/gstappsrc.h>
 #include "video_renderer.h"
+#ifdef HAVE_IM_PRESENTER
+#include "im_presenter.h"
+#endif
 #include <gst/video/videooverlay.h>
 #include <gst/video/navigation.h>
 
@@ -242,6 +245,13 @@ static GstPadProbeReturn measure_pc_delay (GstPad *pad, GstPadProbeInfo *info, g
     return GST_PAD_PROBE_OK;
 }
 
+/* set when the user closed the video window (as opposed to a pipeline failure) */
+static gboolean gui_window_closed = FALSE;
+
+bool video_renderer_window_was_closed (void) {
+    return gui_window_closed;
+}
+
 /* video sinks the GUI may adjust at runtime (aspect, zoom, fullscreen) through stdin commands */
 static GMutex gui_lock;
 static GstElement *gui_sinks[NCODECS] = {0};
@@ -452,6 +462,9 @@ void video_renderer_init(logger_t *render_logger, const char *server_name, video
 
     logger = render_logger;
     logger_debug = (logger_get_level(logger) >= LOGGER_DEBUG);
+#ifdef HAVE_IM_PRESENTER
+    im_presenter_register();   /* Infinite Mirror's own Direct3D 12 sink: -vs imd3d12sink */
+#endif
     hls_seek_enabled = FALSE;
     hls_playing = FALSE;
     hls_seek_start = -1;
@@ -1142,6 +1155,7 @@ static gboolean gstreamer_video_pipeline_bus_callback(GstBus *bus, GstMessage *m
         logger_log(logger, LOGGER_INFO, "GStreamer error (video): %s %s", GST_MESSAGE_SRC_NAME(message),err->message);
         if (strstr(err->message, "Output window was closed")) {
             closed_window = TRUE;
+            gui_window_closed = TRUE;
         }
         if (!hls_video && strstr(err->message,"Internal data stream error")) {
             logger_log(logger, LOGGER_INFO,

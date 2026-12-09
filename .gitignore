@@ -16,3 +16,9 @@ register.txt
 
 # old build folder from before the rename (not part of the project)
 AirPlayPC/
+
+# Switch Frame Tap package downloaded for the SD card (GPL-2.0, not part of this repo)
+switch-sd/
+
+# AMD FSR DLLs (downloaded by UxPlay/third_party/fidelityfx/fetch.sh)
+UxPlay/third_party/fidelityfx/bin/

@@ -24,7 +24,7 @@ echo "== build GUI"
 mkdir -p obj
 windres src/app.rc -O coff -o obj/app.res
 g++ -O2 -std=c++17 -municode -mwindows -static -static-libgcc -static-libstdc++ \
-    src/main.cpp obj/app.res -o obj/InfiniteMirror.exe -lcomctl32 -lshell32 -lole32 -luuid -lws2_32 -liphlpapi -lwlanapi
+    src/main.cpp obj/app.res -o obj/InfiniteMirror.exe -lcomctl32 -lshell32 -lole32 -luuid -lws2_32 -liphlpapi -lwlanapi -ldxgi -lcomdlg32 -lversion -lwintrust -lcrypt32
 
 echo "== assemble $DIST"
 rm -rf "$DIST"
@@ -39,6 +39,12 @@ done
 # every MSYS2 DLL needed by uxplay.exe and the plugins, recursively
 ldd "${files[@]}" | awk '/\/ucrt64\/bin\//{print $3}' | sort -u | while read -r dll; do cp -n "$dll" "$DIST/"; done
 
+# AMD FidelityFX (MIT): FSR 3 frame generation DLLs (AMD-signed, downloaded once) and FSR 1 shaders (built in)
+FFX=../UxPlay/third_party/fidelityfx
+[ -f "$FFX/bin/amd_fidelityfx_loader_dx12.dll" ] || bash "$FFX/fetch.sh"
+cp "$FFX"/bin/amd_fidelityfx_loader_dx12.dll "$FFX"/bin/amd_fidelityfx_framegeneration_dx12.dll "$DIST/"
+cp "$FFX/docs/license.md" "$DIST/LICENSE-AMD-FidelityFX-MIT.txt"
+cp ../UxPlay/third_party/fsr1/license.txt "$DIST/LICENSE-AMD-FSR1-MIT.txt"
 cp ../UxPlay/LICENSE "$DIST/LICENSE-UxPlay-GPL3.txt"
 cp LEGGIMI.txt uxplay-modifiche.diff "$DIST/"
 du -sh "$DIST"

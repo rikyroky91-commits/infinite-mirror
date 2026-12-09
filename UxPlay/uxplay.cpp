@@ -73,6 +73,7 @@
 #include "renderers/video_renderer.h"
 #include "renderers/audio_renderer.h"
 #include "renderers/mux_renderer.h"
+#include "renderers/nx_source.h"
 #ifdef DBUS
 #include <dbus/dbus.h>
 #endif
@@ -133,6 +134,7 @@ static bool show_client_FPS_data = false;
 static bool gui_stats = false;       /* -stats : print "@@" machine-readable reports for the GUI */
 static bool gui_low_latency = false; /* -lowlat : leaky 2-frame video queue */
 static unsigned int gui_audio_jitter_ms = 0; /* -ajitter : audio jitter buffer when -vsync no */
+static std::string nx_target = "";   /* -nx : play a Nintendo Switch (Switch Frame Tap) instead of AirPlay */
 extern "C" void raop_buffer_take_stats(unsigned int *concealed, unsigned int *reordered, unsigned int *too_late);
 extern "C" unsigned int raop_rtp_take_nodata(void);
 static uint64_t gui_bytes = 0;
@@ -1144,6 +1146,8 @@ static void print_info (char *name) {
     printf("-vsync [x]Mirror mode: sync audio to video using timestamps (default)\n");
     printf("          x is optional audio delay: millisecs, decimal, can be neg.\n");
     printf("-vsync no Switch off audio/(server)video timestamp synchronization \n");
+    printf("-nx auto|ip Play a Nintendo Switch running Switch Frame Tap (TCP 9950)\n");
+    printf("          instead of acting as an AirPlay receiver: \"auto\" finds it\n");
     printf("-async [x]Audio-Only mode: sync audio to client video (default: no)\n");
     printf("-async no Switch off audio/(client)video timestamp synchronization\n");
     printf("-db l[:h] Set minimum volume attenuation to l dB (decibels, negative);\n");
@@ -1930,6 +1934,10 @@ static void parse_arguments (int argc, char *argv[]) {
             fullscreen = true;
         } else if (arg == "-stats") {
             gui_stats = true;
+        } else if (arg == "-nx") {
+            /* Infinite Mirror: Nintendo Switch source. auto | auto:<last ip> | <ip>[:port] */
+            if (!option_has_value(i, argc, arg, argv[i+1])) exit(1);
+            nx_target = argv[++i];
         } else if (arg == "-lowlat") {
             gui_low_latency = true;
         } else if (arg == "-ajitter") {
@@ -2905,7 +2913,9 @@ static void *gui_command_thread (void *arg) {
         line[strcspn(line, "\r\n")] = '\0';
         int keep = 1;
         double sx = 1.0, sy = 1.0;
-        if (sscanf(line, "aspect %d %lf %lf", &keep, &sx, &sy) == 3) {
+        if (!strcmp(line, "nx key")) {
+            nx_source_request_keyframe();
+        } else if (sscanf(line, "aspect %d %lf %lf", &keep, &sx, &sy) == 3) {
             video_renderer_gui_set_aspect(keep ? TRUE : FALSE, sx, sy);
         } else if (strncmp(line, "prop ", 5) == 0) {
             char *name = line + 5;
@@ -3823,6 +3833,32 @@ int main (int argc, char *argv[]) {
     render_logger = logger_init();
     logger_set_callback(render_logger, log_callback, NULL);
     logger_set_level(render_logger, log_level);
+
+    if (!nx_target.empty()) {
+        /* Infinite Mirror: Nintendo Switch source. No AirPlay server and no DNS-SD: the console's
+         * H.264 goes to the same video renderer (decoder, low-latency queue, statistics, window). */
+        nx_options_t nxo;
+        nxo.target = nx_target.c_str();
+        nxo.audiosink = use_audio ? audiosink.c_str() : NULL;
+        nxo.video_sync = video_sync;
+        nxo.audio_delay_ns = audio_delay_aac;
+        nxo.jitter_ms = gui_audio_jitter_ms ? gui_audio_jitter_ms : 40;
+        nxo.stats = gui_stats;
+        while (true) {
+            video_renderer_init(render_logger, server_name.c_str(), videoflip, video_parser.c_str(), "",
+                                video_decoder.c_str(), video_converter.c_str(), videosink.c_str(),
+                                videosink_options.c_str(), fullscreen, video_sync, false, false,
+                                playbin_version, NULL);
+            video_renderer_start();
+            nx_source_run(render_logger, &nxo);
+            bool closed = video_renderer_window_was_closed();
+            video_renderer_destroy();
+            if (closed) break;
+            LOGI("video pipeline stopped: restarting the Nintendo Switch source");
+        }
+        logger_destroy(render_logger);
+        exit(0);
+    }
 
     if (use_audio) {
         if (!video_sync && gui_audio_jitter_ms) {

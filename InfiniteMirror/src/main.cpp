@@ -3,6 +3,7 @@
 //
 // Talks to uxplay.exe through pipes:
 //   stdout  "@@STATS ...", "@@SOURCE <caps>", "@@DISPLAY <caps>", "@@CLIENT ...", "@@KEY <name>", "@@DISCONNECTED"
+//           Nintendo Switch source (-nx): "@@NXSEARCH <what>", "@@NXFOUND <ip>", "@@NXSTATUS <reason>|<head>|<detail>"
 //   stdin   "prop <name> <value>"  (video sink properties: fullscreen, force-aspect-ratio, scale-x/y)
 
 #ifndef UNICODE
@@ -27,6 +28,7 @@
 #include <cstdlib>
 #include <algorithm>
 #include <cmath>
+#include <cwctype>
 
 // ------------------------------------------------------------------ ids
 enum {
@@ -35,7 +37,9 @@ enum {
     CTL_AUDIO, CTL_START, CTL_STOP, CTL_FIREWALL, CTL_LOG,
     CTL_ST_STATE, CTL_ST_DEVICE, CTL_ST_CODEC, CTL_ST_RES, CTL_ST_COLOR, CTL_ST_HDR,
     CTL_ST_BITRATE, CTL_ST_FPS, CTL_ST_NET, CTL_ST_GAP, CTL_ST_DROP, CTL_ST_PC,
-    CTL_ASPECT, CTL_OSD, CTL_HOTSPOT
+    CTL_ASPECT, CTL_OSD, CTL_HOTSPOT,
+    CTL_SOURCE, CTL_NXIP, CTL_LBL_NAME, CTL_NX_HINT, CTL_LBL_GAP, CTL_BITRATE_NOTE, CTL_HELP,
+    CTL_UPSCALE, CTL_FRAMEGEN, CTL_DLSS
 };
 #define WM_APP_LINE    (WM_APP + 1)
 #define WM_APP_EXIT    (WM_APP + 2)
@@ -54,12 +58,17 @@ struct Settings {
     int codec = 0;        // 0 = H.265+H.264, 1 = H.264 only
     int engine = 0;       // 0 = D3D12, 1 = D3D11, 2 = software
     bool hdr = false;
+    bool upscale = false;   // AMD FSR 1 upscaling when the picture is shown bigger than it arrives
+    bool framegen = false;  // AMD FSR 3 frame generation (x2)
     bool fullscreen = false;
     int aspect = 0;       // 0 = fit (black bars), 1 = fill (crop), 2 = stretch
     bool osd = false;     // statistics drawn over the video
     int latency = 1;      // 0 = ultra low latency, 1 = synced, 2 = smooth
     int bufferMs = 200;
     bool audio = true;
+    int source = 0;       // 0 = iPhone / iPad (AirPlay), 1 = Nintendo Switch (Switch Frame Tap / NXBeam)
+    std::wstring nxIp;    // Switch address typed by the user; empty = find it automatically
+    std::wstring nxLast;  // address where the Switch was found last time (tried first)
 };
 
 struct ResOption { int w, h; const wchar_t *label; };
@@ -67,6 +76,15 @@ static std::vector<ResOption> kRes;  // filled at startup (first entry = native 
 static const wchar_t *kAspectNames[] = { L"Adatta (bande nere)", L"Riempi (taglia i bordi)", L"Stira (deforma)" };
 
 static Settings g;
+static bool gFgActive = false;  // FSR 3 frame generation is generating frames
+static bool gImSink = false;    // the running receiver uses Infinite Mirror's own D3D12 window (FSR switchable)
+static std::wstring gUpState, gFgState;  // FSR 1 / FSR 3 state, shown in the on-screen statistics
+static std::wstring gOsdBase;            // statistics part of the on-screen text
+static ULONGLONG gOsdFlashUntil = 0;     // F3/F4 show the statistics for a moment even when F1 is off
+static int gFgSlowSeconds = 0;           // seconds in a row with FSR 3 on and real frames being dropped
+static int gFgOut = 0;          // frames shown per second while generating (0 = not measured)
+static bool IsSwitch() { return g.source == 1; }
+static bool gSwitchHint720 = false;         // the "720p -> how to get 1080p" tip was shown this session
 static HINSTANCE hInst;
 static HWND hMain, hLog, hOsd;
 static HFONT hFont, hFontBold, hFontOsd;
@@ -86,6 +104,7 @@ static bool gHotspotOn = false;
 static bool gHotspotBusy = false;
 static bool gRestartPending = false;        // start again as soon as the current receiver has exited
 static std::string gHotspotSsid;
+static std::string gHotspotBand;            // band reported by Windows, e.g. "FiveGigahertz"
 static std::string gHotspotIp;              // PC address on its own hotspot (usually 192.168.137.1)
 
 static int S(int v) { return MulDiv(v, dpi, 96); }
@@ -164,12 +183,18 @@ static void LoadSettings() {
     g.codec = gi(L"codec", g.codec);
     g.engine = gi(L"engine", g.engine);
     g.hdr = gi(L"hdr", g.hdr);
+    g.upscale = gi(L"upscale", g.upscale);
+    g.framegen = gi(L"framegen", g.framegen);
     g.fullscreen = gi(L"fullscreen", g.fullscreen);
     g.aspect = gi(L"aspect", g.aspect);
     g.osd = gi(L"osd", g.osd);
     g.latency = gi(L"latency", g.latency);
     g.bufferMs = gi(L"bufferMs", g.bufferMs);
     g.audio = gi(L"audio", g.audio);
+    g.source = gi(L"source", g.source);
+    GetPrivateProfileStringW(L"s", L"nxIp", L"", buf, 256, iniPath.c_str()); g.nxIp = buf;
+    GetPrivateProfileStringW(L"s", L"nxLast", L"", buf, 256, iniPath.c_str()); g.nxLast = buf;
+    if (g.source < 0 || g.source > 1) g.source = 0;
     if (g.res < 0 || g.res >= (int)kRes.size()) g.res = 1;
     if (g.aspect < 0 || g.aspect > 2) g.aspect = 0;
 }
@@ -180,8 +205,12 @@ static void SaveSettings() {
     WritePrivateProfileStringW(L"s", L"pin", g.pin.c_str(), iniPath.c_str());
     wi(L"usePin", g.usePin); wi(L"res", g.res); wi(L"fps", g.fps); wi(L"codec", g.codec);
     wi(L"engine", g.engine); wi(L"hdr", g.hdr); wi(L"fullscreen", g.fullscreen);
+    wi(L"upscale", g.upscale); wi(L"framegen", g.framegen);
     wi(L"aspect", g.aspect); wi(L"osd", g.osd);
     wi(L"latency", g.latency); wi(L"bufferMs", g.bufferMs); wi(L"audio", g.audio);
+    wi(L"source", g.source);
+    WritePrivateProfileStringW(L"s", L"nxIp", g.nxIp.c_str(), iniPath.c_str());
+    WritePrivateProfileStringW(L"s", L"nxLast", g.nxLast.c_str(), iniPath.c_str());
 }
 
 static void ReadUi() {
@@ -193,26 +222,41 @@ static void ReadUi() {
     g.codec = ComboSel(CTL_CODEC);
     g.engine = ComboSel(CTL_ENGINE);
     g.hdr = Checked(CTL_HDR);
+    g.upscale = Checked(CTL_UPSCALE);
+    g.framegen = Checked(CTL_FRAMEGEN);
     g.fullscreen = Checked(CTL_FULLSCREEN);
     g.aspect = ComboSel(CTL_ASPECT);
     g.osd = Checked(CTL_OSD);
     g.latency = ComboSel(CTL_LATENCY);
     g.bufferMs = (int)SendDlgItemMessageW(hMain, CTL_BUFFER, TBM_GETPOS, 0, 0) * 10;
     g.audio = Checked(CTL_AUDIO);
+    g.source = ComboSel(CTL_SOURCE) == 1 ? 1 : 0;
+    g.nxIp = GetText(CTL_NXIP);
+    while (!g.nxIp.empty() && iswspace(g.nxIp.back())) g.nxIp.pop_back();
+    while (!g.nxIp.empty() && iswspace(g.nxIp.front())) g.nxIp.erase(0, 1);
 }
 
 // ------------------------------------------------------------------ UI rules
 static void UpdateDependentControls() {
+    bool nx = ComboSel(CTL_SOURCE) == 1;
     // 1440p / 4K need H.265; HDR needs H.265 and a GPU engine
     int res = ComboSel(CTL_RES);
     bool highRes = res >= 0 && res < (int)kRes.size() && kRes[res].h > 1080;
     bool h264only = ComboSel(CTL_CODEC) == 1;
     if (highRes && h264only) ComboSet(CTL_CODEC, 0), h264only = false;
     bool gpu = ComboSel(CTL_ENGINE) != 2;
-    bool hdrPossible = !h264only && gpu;
-    if (!hdrPossible) Check(CTL_HDR, false);
+    if (h264only || !gpu) Check(CTL_HDR, false);
+    bool hdrPossible = !h264only && gpu && !nx;   // the Switch sends 8-bit SDR H.264 only
     bool idle = !running;
-    EnableWindow(GetDlgItem(hMain, CTL_HDR), idle && hdrPossible);
+    // AMD FSR runs in Infinite Mirror's own Direct3D 12 window (8-bit): not with HDR, nor with the D3D11/CPU paths
+    bool d3d12 = ComboSel(CTL_ENGINE) == 0;
+    if (!d3d12) Check(CTL_UPSCALE, false), Check(CTL_FRAMEGEN, false);
+    bool fsr = Checked(CTL_UPSCALE) || Checked(CTL_FRAMEGEN);
+    if (fsr || !hdrPossible) Check(CTL_HDR, false);
+    EnableWindow(GetDlgItem(hMain, CTL_HDR), idle && hdrPossible && !fsr);
+    for (int id : { CTL_UPSCALE, CTL_FRAMEGEN }) EnableWindow(GetDlgItem(hMain, id), idle && d3d12 && !Checked(CTL_HDR));
+    // the Switch chooses resolution, frame rate and codec itself (720p/1080p, up to 60 fps, H.264)
+    for (int id : { CTL_RES, CTL_FPS, CTL_CODEC }) EnableWindow(GetDlgItem(hMain, id), idle && !nx);
     bool smooth = ComboSel(CTL_LATENCY) == 2;
     EnableWindow(GetDlgItem(hMain, CTL_BUFFER), idle && smooth);
     EnableWindow(GetDlgItem(hMain, CTL_PIN), idle && Checked(CTL_PIN_CHECK));
@@ -224,14 +268,45 @@ static void UpdateDependentControls() {
         L"Audio e video allineati con i tempi dell'iPhone. Buona per uso generale.",
         L"Aggiunge un buffer: più ritardo ma niente scatti su Wi-Fi instabile. Ideale per film."
     };
+    static const wchar_t *nxHints[] = {
+        L"Ogni fotogramma va a schermo appena arriva: il minimo ritardo per giocare dal PC. "
+        L"Audio con 40 ms di margine. Ancora meglio a schermo intero.",
+        L"Fotogrammi a ritmo regolare con 40 ms di margine, audio allineato. Più fluida su Wi-Fi.",
+        L"Aggiunge un buffer: più ritardo ma niente scatti su Wi-Fi instabile. Per guardare, non per giocare."
+    };
     int l = ComboSel(CTL_LATENCY);
-    SetText(CTL_LAT_HINT, (l >= 0 && l < 3) ? hints[l] : L"");
+    SetText(CTL_LAT_HINT, (l >= 0 && l < 3) ? (nx ? nxHints[l] : hints[l]) : L"");
+}
+
+static void HotspotBandTip();
+
+// texts and fields that depend on the source (iPhone or Switch)
+static void ApplySourceUi() {
+    bool nx = ComboSel(CTL_SOURCE) == 1;
+    g.source = nx ? 1 : 0;
+    if (nx && gHotspotOn && gHotspotBand == "FiveGigahertz") HotspotBandTip();
+    SetText(CTL_LBL_NAME, nx ? L"IP della Switch" : L"Nome sull'iPhone");
+    ShowWindow(GetDlgItem(hMain, CTL_NAME), nx ? SW_HIDE : SW_SHOW);
+    ShowWindow(GetDlgItem(hMain, CTL_NXIP), nx ? SW_SHOW : SW_HIDE);
+    for (int id : { CTL_PIN_CHECK, CTL_PIN }) ShowWindow(GetDlgItem(hMain, id), nx ? SW_HIDE : SW_SHOW);
+    ShowWindow(GetDlgItem(hMain, CTL_NX_HINT), nx ? SW_SHOW : SW_HIDE);
+    SetText(CTL_LBL_GAP, nx ? L"Switch" : L"iPhone→PC");
+    SetText(CTL_BITRATE_NOTE, nx ? L"Bitrate e qualità li decide la Switch (impostazioni di Switch Frame Tap): qui vedi quelli reali."
+                                 : L"Il bitrate lo decide l'iPhone (in base a risoluzione, FPS e rete): qui vedi quello reale.");
+    SetText(CTL_HELP, nx ?
+        L"Sulla Switch: Switch Frame Tap (o NXBeam) con Connessione: Rete, stessa rete del PC o modalità diretta. "
+        L"Avvia un gioco. 1080p: console nel dock, oppure ReverseNX-RT → Docked.\n"
+        L"Nella finestra video: F11 / doppio clic schermo intero · Esc esci · F1 statistiche · F2 adattamento · F3 upscaling · F4 frame gen" :
+        L"Sull'iPhone: Centro di Controllo → Duplica schermo → scegli il nome. Stessa rete o modalità diretta.\n"
+        L"Nella finestra video: F11 / doppio clic schermo intero · Esc esci · F1 statistiche · F2 adattamento · F3 upscaling · F4 frame gen");
+    SetText(CTL_START, nx ? L"Avvia (Switch)" : L"Avvia ricevitore");
+    UpdateDependentControls();
 }
 
 static void SetSettingsEnabled(bool enable) {
     // aspect and on-screen statistics stay changeable while running
-    int ids[] = { CTL_NAME, CTL_PIN_CHECK, CTL_PIN, CTL_RES, CTL_FPS, CTL_CODEC, CTL_ENGINE, CTL_HDR,
-                  CTL_LATENCY, CTL_BUFFER, CTL_AUDIO };
+    int ids[] = { CTL_SOURCE, CTL_NAME, CTL_NXIP, CTL_PIN_CHECK, CTL_PIN, CTL_RES, CTL_FPS, CTL_CODEC, CTL_ENGINE, CTL_HDR,
+                  CTL_UPSCALE, CTL_FRAMEGEN, CTL_LATENCY, CTL_BUFFER, CTL_AUDIO };
     for (int id : ids) EnableWindow(GetDlgItem(hMain, id), enable);
     EnableWindow(GetDlgItem(hMain, CTL_START), enable);
     EnableWindow(GetDlgItem(hMain, CTL_STOP), !enable);
@@ -239,12 +314,18 @@ static void SetSettingsEnabled(bool enable) {
     UpdateDependentControls();
 }
 
+static const wchar_t *WaitingText() { return IsSwitch() ? L"In attesa della Switch…" : L"In attesa dell'iPhone…"; }
+
 static void ResetStatus(const wchar_t *state) {
     SetText(CTL_ST_STATE, state);
+    gFgOut = 0;
+    gFgActive = false;
     for (int id : { CTL_ST_DEVICE, CTL_ST_CODEC, CTL_ST_RES, CTL_ST_COLOR, CTL_ST_HDR, CTL_ST_BITRATE, CTL_ST_FPS,
                     CTL_ST_GAP, CTL_ST_DROP, CTL_ST_PC })
         SetText(id, L"—");
     gOsdText.clear();
+    gOsdBase.clear();
+    gFgSlowSeconds = 0;
 }
 
 // ------------------------------------------------------------------ network diagnostics
@@ -398,13 +479,21 @@ static void ApplyAspect(bool force) {
     gAppliedAspect = b;
 }
 
+static bool OsdWanted() { return g.osd || GetTickCount64() < gOsdFlashUntil; }
+
+// statistics + FSR lines
+static void ComposeOsd() {
+    std::wstring fsr = L"Upscaling F3   " + gUpState + L"\nFrame gen F4   " + gFgState;
+    gOsdText = gOsdBase.empty() ? fsr : gOsdBase + L"\n" + fsr + L"\nF1 statistiche · F2 adattamento · F11 schermo intero";
+}
+
 static void UpdateOsd() {
     if (!hOsd) return;
-    HWND video = g.osd ? FindVideoWindow() : nullptr;
+    HWND video = OsdWanted() ? FindVideoWindow() : nullptr;
     if (!video || IsIconic(video) || gOsdText.empty()) { ShowWindow(hOsd, SW_HIDE); return; }
     POINT p = { S(16), S(16) };
     ClientToScreen(video, &p);
-    SetWindowPos(hOsd, HWND_TOPMOST, p.x, p.y, S(360), S(196), SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    SetWindowPos(hOsd, HWND_TOPMOST, p.x, p.y, S(490), S(236), SWP_NOACTIVATE | SWP_SHOWWINDOW);
     InvalidateRect(hOsd, nullptr, TRUE);
 }
 
@@ -445,7 +534,8 @@ static void HandleKey(const std::string &k) {
     if (k == "DoubleClick") SendCmd("prop fullscreen toggle");
 }
 
-// Shortcuts: F11 full screen, Esc leave full screen, F1 statistics, F2 fit mode.
+// Shortcuts: F11 full screen, Esc leave full screen, F1 statistics, F2 fit mode, F3 FSR 1 upscaling,
+// F4 FSR 3 frame generation.
 // Active while the video window or this app is in front. A low-level hook is used because the
 // Direct3D video window does not reliably forward function keys.
 static HHOOK gKbHook = nullptr;
@@ -455,7 +545,7 @@ static LRESULT CALLBACK KeyboardHook(int code, WPARAM wp, LPARAM lp) {
         const KBDLLHOOKSTRUCT *k = (const KBDLLHOOKSTRUCT *)lp;
         DWORD vk = k->vkCode & 0xff;
         bool down = (wp == WM_KEYDOWN || wp == WM_SYSKEYDOWN);
-        if (vk == VK_F11 || vk == VK_F1 || vk == VK_F2 || vk == VK_ESCAPE) {
+        if (vk == VK_F11 || vk == VK_F1 || vk == VK_F2 || vk == VK_F3 || vk == VK_F4 || vk == VK_ESCAPE) {
             DWORD pid = 0;
             GetWindowThreadProcessId(GetForegroundWindow(), &pid);
             bool onVideo = pid == child.dwProcessId;
@@ -471,33 +561,74 @@ static LRESULT CALLBACK KeyboardHook(int code, WPARAM wp, LPARAM lp) {
     return CallNextHookEx(gKbHook, code, wp, lp);
 }
 
+// F3 / F4: switch FSR 1 upscaling / FSR 3 frame generation while the video plays
+static void ToggleFsr(bool fg) {
+    gOsdFlashUntil = GetTickCount64() + 4000;
+    if (!gImSink) {
+        AppendLog(L"[FSR] F3/F4 funzionano con Motore video \"Direct3D 12\" e HDR spento");
+    } else if (fg) {
+        g.framegen = !g.framegen;
+        Check(CTL_FRAMEGEN, g.framegen);
+        SendCmd(g.framegen ? "prop frame-generation true" : "prop frame-generation false");
+        gFgState = g.framegen ? L"accesa…" : L"spenta";
+        AppendLog(g.framegen ? L"[FSR 3] frame generation accesa (F4)" : L"[FSR 3] frame generation spenta (F4)");
+    } else {
+        g.upscale = !g.upscale;
+        Check(CTL_UPSCALE, g.upscale);
+        SendCmd(g.upscale ? "prop upscaling true" : "prop upscaling false");
+        gUpState = g.upscale ? L"acceso…" : L"spento";
+        AppendLog(g.upscale ? L"[FSR 1] upscaling acceso (F3)" : L"[FSR 1] upscaling spento (F3)");
+    }
+    SaveSettings();
+    ComposeOsd();
+    UpdateOsd();
+}
+
 static void HandleHotkey(DWORD vk) {
     if (vk == VK_F11) SendCmd("prop fullscreen toggle");
     else if (vk == VK_ESCAPE) SendCmd("prop fullscreen false");
     else if (vk == VK_F1) SetOsd(!g.osd);
     else if (vk == VK_F2) SetAspect(g.aspect + 1);
+    else if (vk == VK_F3) ToggleFsr(false);
+    else if (vk == VK_F4) ToggleFsr(true);
 }
 
 // ------------------------------------------------------------------ receiver process
 static std::wstring BuildArgs() {
     std::vector<std::wstring> a;
-    std::wstring name = g.name.empty() ? L"Infinite Mirror" : g.name;
+    bool nx = IsSwitch();
+    // ASCII only: the core rejects other characters in the name (it is the video window title)
+    std::wstring name = nx ? L"Nintendo Switch - Infinite Mirror" : (g.name.empty() ? L"Infinite Mirror" : g.name);
     a.push_back(L"-n"); a.push_back(name); a.push_back(L"-nh");
     a.push_back(L"-stats");
 
-    const ResOption &r = kRes[g.res];
-    int fps = g.fps == 0 ? 30 : 60;
-    a.push_back(L"-s"); a.push_back(std::to_wstring(r.w) + L"x" + std::to_wstring(r.h) + L"@" + std::to_wstring(fps));
-    a.push_back(L"-fps"); a.push_back(std::to_wstring(fps));
-    bool h265 = g.codec == 0 || r.h > 1080;
-    if (h265) a.push_back(L"-h265");
+    bool h265 = false;
+    if (nx) {
+        // the Switch is found by its broadcast or a scan of the local network; the last address is tried first
+        a.push_back(L"-nx");
+        a.push_back(!g.nxIp.empty() ? g.nxIp : (g.nxLast.empty() ? L"auto" : L"auto:" + g.nxLast));
+    } else {
+        const ResOption &r = kRes[g.res];
+        int fps = g.fps == 0 ? 30 : 60;
+        a.push_back(L"-s"); a.push_back(std::to_wstring(r.w) + L"x" + std::to_wstring(r.h) + L"@" + std::to_wstring(fps));
+        a.push_back(L"-fps"); a.push_back(std::to_wstring(fps));
+        h265 = g.codec == 0 || r.h > 1080;
+        if (h265) a.push_back(L"-h265");
+    }
 
     // decoding / display path. UxPlay rewrites "h264" -> "h265" in these names for the H.265 pipeline.
     std::wstring sink;
     if (g.engine == 0) {
         a.push_back(L"-vd"); a.push_back(L"d3d12h264dec");
         a.push_back(L"-vc"); a.push_back(L"d3d12convert");
-        sink = L"d3d12videosink fullscreen-on-alt-enter=true";
+        if (!(g.hdr && h265)) {
+            // own Direct3D 12 window with AMD FSR (same for iPhone and Switch): F3/F4 switch it while playing
+            sink = L"imd3d12sink";
+            if (g.upscale) sink += L" upscaling=true";
+            if (g.framegen) sink += L" frame-generation=true";
+        } else {
+            sink = L"d3d12videosink fullscreen-on-alt-enter=true";  // HDR10 output (10 bit), no FSR
+        }
     } else if (g.engine == 1) {
         a.push_back(L"-vd"); a.push_back(L"d3d11h264dec");
         a.push_back(L"-vc"); a.push_back(L"d3d11convert");
@@ -508,7 +639,10 @@ static std::wstring BuildArgs() {
     }
     if (g.fullscreen) sink += L" fullscreen=true";
     if (g.aspect == 2) sink += L" force-aspect-ratio=false";
-    if (g.hdr && h265 && g.engine != 2) sink += L" display-format=r10g10b10a2-unorm";
+    gImSink = sink.rfind(L"imd3d12sink", 0) == 0;
+    gUpState = !gImSink ? L"non disponibile (motore/HDR)" : g.upscale ? L"acceso" : L"spento";
+    gFgState = !gImSink ? L"non disponibile (motore/HDR)" : g.framegen ? L"accesa" : L"spenta";
+    if (g.hdr && h265 && g.engine != 2 && !gImSink) sink += L" display-format=r10g10b10a2-unorm";
     // QoS lets the sink tell the decoder to skip "late" frames: on Wi-Fi jitter that shows up as stutter
     sink += L" qos=false";
     if (g.latency == 0) sink += L" max-lateness=-1";  // never discard a frame for being late: show it now
@@ -528,14 +662,14 @@ static std::wstring BuildArgs() {
     // Ultra: a 50 ms device buffer with 10 ms periods. "low-latency=true" (3 ms periods) made the
     // timestamped audio realign about every 2 s in tests (7 discontinuities in 12 s, each a click).
     else if (g.latency == 0) { a.push_back(L"-as"); a.push_back(L"wasapi2sink buffer-time=50000 latency-time=10000"); }
-    if (g.usePin) {
+    if (g.usePin && !nx) {
         std::wstring pin;
         for (wchar_t c : g.pin) if (c >= L'0' && c <= L'9') pin += c;
         a.push_back(L"-pin");
         if (pin.size() == 4 && pin != L"0000") a.push_back(pin);  // otherwise UxPlay picks a random PIN (shown in the log)
         a.push_back(L"-reg"); a.push_back(dataDir + L"\\register.txt");
     }
-    a.push_back(L"-key"); a.push_back(dataDir + L"\\identity.pem");  // stable identity across restarts
+    if (!nx) { a.push_back(L"-key"); a.push_back(dataDir + L"\\identity.pem"); }  // stable identity across restarts
 
     std::wstring cmd = Quote(exeDir + L"\\uxplay.exe");
     for (auto &s : a) cmd += L" " + Quote(s);
@@ -593,8 +727,11 @@ static void StartReceiver() {
 
     OpenLogFile();
     // direct mode: announce the hotspot address, so the iPhone connects straight to it
+    // (the Switch source needs nothing: it scans the hotspot network too)
     gHotspotIp = gHotspotOn ? FindHotspotIPv4() : "";
-    if (!gHotspotIp.empty()) {
+    if (IsSwitch()) {
+        SetEnvironmentVariableW(L"INFINITE_MIRROR_MDNS_IPV4", nullptr);
+    } else if (!gHotspotIp.empty()) {
         SetEnv(L"INFINITE_MIRROR_MDNS_IPV4", Widen(gHotspotIp));
         AppendLog(L"[hotspot] il ricevitore si annuncia sull'hotspot (" + Widen(gHotspotIp) + L")");
     } else {
@@ -636,8 +773,9 @@ static void StartReceiver() {
     CreateThread(nullptr, 0, ReaderThread, nullptr, 0, nullptr);
     running = true;
     gAppliedAspect.clear();
+    gSwitchHint720 = false;
     SetSettingsEnabled(false);
-    ResetStatus(L"In attesa dell'iPhone…");
+    ResetStatus(WaitingText());
     UpdateNetwork(true);
     SetTimer(hMain, NET_TIMER, 5000, nullptr);
     SetTimer(hMain, VIDEO_TIMER, 250, nullptr);
@@ -678,7 +816,11 @@ static void HandleLine(const std::string &line) {
                &kbps, &fps, codec, &gap, &dropped, &netmin, &netmax, &pc);
         wchar_t b[160];
         swprintf(b, 160, L"%.1f Mbit/s", kbps / 1000.0); SetText(CTL_ST_BITRATE, b);
-        swprintf(b, 160, L"%.0f", fps); SetText(CTL_ST_FPS, b);
+        std::wstring fpsText;
+        if (gFgActive && gFgOut > fps) { swprintf(b, 160, L"%.0f → %d (FSR 3)", fps, gFgOut); fpsText = b; }
+        else if (gFgActive) { swprintf(b, 160, L"%.0f, x2 con FSR 3", fps); fpsText = b; }
+        else { swprintf(b, 160, L"%.0f", fps); fpsText = b; }
+        SetText(CTL_ST_FPS, fpsText);
         std::wstring osdNet = L"—", osdPc = L"—";
         // iPhone capture -> arrival here. The best value of the last ~30 s is the normal delay;
         // anything well above it is a frame that got stuck on the way (Wi-Fi or iPhone side).
@@ -693,7 +835,11 @@ static void HandleLine(const std::string &line) {
             swprintf(b, 160, L"picco +%.0f ms%s", extra, extra >= 150 ? L"  ⚠" : L"");
             osdNet = b;
             if (extra >= 150) {
-                swprintf(b, 160, L"[rete] fotogramma arrivato con %.0f ms di ritardo in più del normale", extra);
+                // Switch: the value is the console's own delay (game frame -> sent), network not included
+                if (IsSwitch())
+                    swprintf(b, 160, L"[Switch] fotogramma pronto con %.0f ms di ritardo in più del normale (cattura/codifica sulla console)", extra);
+                else
+                    swprintf(b, 160, L"[rete] fotogramma arrivato con %.0f ms di ritardo in più del normale", extra);
                 AppendLog(b);
             }
         }
@@ -708,6 +854,17 @@ static void HandleLine(const std::string &line) {
         } else {
             SetText(CTL_ST_PC, g.latency == 0 ? L"—" : L"— (solo in Ultra)");
         }
+        // FSR 3 costs GPU time: on a slow GPU (integrated graphics, big window) real frames get dropped
+        if (gFgActive && g.latency == 0 && dropped >= 3) {
+            if (++gFgSlowSeconds == 5) {
+                wchar_t w[320];
+                swprintf(w, 320, L"[FSR 3] la scheda video non tiene il passo: si perdono %u fotogrammi reali al secondo. "
+                                 L"Spegni FSR 1 (F3) o la frame generation (F4), oppure usa una finestra più piccola.", dropped);
+                AppendLog(w);
+            }
+        } else if (gFgSlowSeconds < 5) {
+            gFgSlowSeconds = 0;  // warned at most once per session
+        }
         if (g.latency == 0) {
             swprintf(b, 160, L"%u/s (vecchi, saltati per non accumulare ritardo)", dropped);
             SetText(CTL_ST_DROP, b);
@@ -720,18 +877,19 @@ static void HandleLine(const std::string &line) {
         // on-screen statistics (F1)
         wchar_t o[600];
         swprintf(o, 600,
-                 L"FPS            %.0f\n"
+                 L"FPS            %ls\n"
                  L"Bitrate        %.1f Mbit/s\n"
                  L"Video          %ls  %dx%d\n"
-                 L"iPhone→PC      %ls\n"
+                 L"%ls%ls\n"
                  L"Ritardo PC     %ls\n"
                  L"Scartati       %ls\n"
-                 L"Adattamento    %ls\n"
-                 L"F1 statistiche · F2 adattamento · F11 schermo intero",
-                 fps, kbps / 1000.0, Widen(codec).c_str(), gVideoW, gVideoH, osdNet.c_str(), osdPc.c_str(),
+                 L"Adattamento    %ls",
+                 fpsText.c_str(), kbps / 1000.0, Widen(codec).c_str(), gVideoW, gVideoH,
+                 IsSwitch() ? L"Switch         " : L"iPhone→PC      ", osdNet.c_str(), osdPc.c_str(),
                  g.latency == 0 ? (std::to_wstring(dropped) + L"/s").c_str() : L"—", kAspectNames[g.aspect]);
-        gOsdText = o;
-        if (g.osd) UpdateOsd();
+        gOsdBase = o;
+        ComposeOsd();
+        if (OsdWanted()) UpdateOsd();
         return;
     }
     if (line.rfind("@@KEY ", 0) == 0) {
@@ -752,9 +910,112 @@ static void HandleLine(const std::string &line) {
         std::string bits = !depth.empty() ? depth : (prof.find("10") != std::string::npos ? "10" : "8");
         SetText(CTL_ST_COLOR, Widen(bits + " bit" + (prof.empty() ? "" : "  (" + prof + ")")));
         bool hdr = IsHdrColorimetry(col);
-        SetText(CTL_ST_HDR, hdr ? L"SÌ — inviato dall'iPhone (" + Widen(col) + L")"
-                                : L"No — l'iPhone invia SDR" + (col.empty() ? std::wstring() : L" (" + Widen(col) + L")"));
+        if (IsSwitch())
+            SetText(CTL_ST_HDR, L"No — la Switch invia SDR");
+        else
+            SetText(CTL_ST_HDR, hdr ? L"SÌ — inviato dall'iPhone (" + Widen(col) + L")"
+                                    : L"No — l'iPhone invia SDR" + (col.empty() ? std::wstring() : L" (" + Widen(col) + L")"));
         AppendLog(L"[stream] " + Widen(caps.substr(0, caps.find(", codec_data"))));
+        // handheld picture: tell once how to get the docked 1080p one
+        if (IsSwitch() && gVideoH > 0 && gVideoH <= 720 && !gSwitchHint720) {
+            gSwitchHint720 = true;
+            AppendLog(L"[Switch] 720p: il gioco disegna l'immagine della modalità portatile. Per il 1080p metti la console "
+                      L"nel dock (via rete), oppure in portatile apri l'overlay (Ultrahand/Tesla) → ReverseNX-RT o "
+                      L"Switch Frame Tap → Docked e salva: da quel momento il gioco parte sempre in 1080p.");
+        }
+        return;
+    }
+    if (line.rfind("@@NXSEARCH ", 0) == 0) {
+        std::string w = line.substr(11);
+        std::wstring s;
+        if (w == "beacon") s = L"Cerco la Switch in rete…";
+        else if (w.rfind("scan ", 0) == 0) s = L"Cerco la Switch sulla rete " + Widen(w.substr(5)) + L"…";
+        else if (w.rfind("connect ", 0) == 0) s = L"Collegamento a " + Widen(w.substr(8)) + L"…";
+        else if (w.rfind("invalid ", 0) == 0) {
+            s = L"Indirizzo della Switch non valido";
+            AppendLog(L"[Switch] indirizzo non valido: \"" + Widen(w.substr(8)) + L"\" (esempio: 192.168.1.50)");
+        } else s = Widen(w);
+        SetText(CTL_ST_STATE, s);
+        return;
+    }
+    if (line.rfind("@@NXFOUND ", 0) == 0) {
+        std::wstring ip = Widen(line.substr(10));
+        AppendLog(L"[Switch] collegata a " + ip);
+        if (g.nxLast != ip) { g.nxLast = ip; SaveSettings(); }  // tried first next time
+        return;
+    }
+    if (line.rfind("@@NXSTATUS ", 0) == 0) {
+        // why the console sends no picture (e.g. no game running); empty = the picture is back
+        std::string rest = line.substr(11);
+        size_t p1 = rest.find('|'), p2 = p1 == std::string::npos ? p1 : rest.find('|', p1 + 1);
+        std::string head = p1 == std::string::npos ? "" : rest.substr(p1 + 1, p2 == std::string::npos ? std::string::npos : p2 - p1 - 1);
+        std::string detail = p2 == std::string::npos ? "" : rest.substr(p2 + 1);
+        if (!head.empty()) {
+            SetText(CTL_ST_STATE, L"Switch: " + Widen(head));
+            AppendLog(L"[Switch] " + Widen(head) + (detail.empty() ? L"" : L" — " + Widen(detail)));
+        }
+        return;
+    }
+    // AMD FSR in the video window
+    if (line.rfind("@@FGRATE ", 0) == 0) {           // real and shown frames per second while generating
+        int in = 0, out = 0;
+        sscanf(line.c_str(), "@@FGRATE %d %d", &in, &out);
+        gFgOut = out;
+        return;
+    }
+    if (line.rfind("@@FG ", 0) == 0) {
+        std::string rest = line.substr(5), what = rest.substr(0, rest.find(' '));
+        std::string arg = rest.find(' ') == std::string::npos ? "" : rest.substr(rest.find(' ') + 1);
+        if (what == "ready") {
+            gFgState = L"accesa";
+            AppendLog(L"[FSR 3] frame generation pronta (AMD FidelityFX " + Widen(arg) + L")");
+        } else if (what == "off") {
+            gFgOut = 0;
+            gFgActive = false;
+            gFgState = L"spenta";
+        } else if (what == "active") {
+            gFgActive = true;
+            int fps = 0, hz = 0;
+            sscanf(arg.c_str(), "%d %d", &fps, &hz);
+            gFgState = L"attiva: " + std::to_wstring(fps) + L" → " + std::to_wstring(2 * fps) + L" FPS";
+            AppendLog(L"[FSR 3] frame generation attiva: ~" + std::to_wstring(fps) + L" FPS reali, schermo " +
+                      std::to_wstring(hz) + L" Hz → un fotogramma generato tra ogni coppia");
+        } else if (what == "standby") {
+            int fps = 0, hz = 0;
+            sscanf(arg.c_str(), "%d %d", &fps, &hz);
+            gFgOut = 0;
+            gFgActive = false;
+            gFgState = L"in pausa (" + std::to_wstring(fps) + L" FPS su schermo " + std::to_wstring(hz) + L" Hz)";
+            AppendLog(L"[FSR 3] frame generation in pausa: ~" + std::to_wstring(fps) + L" FPS su schermo a " +
+                      std::to_wstring(hz) + L" Hz, raddoppiarli non si vedrebbe (serve uno schermo più veloce)");
+        } else if (what == "unavailable") {
+            gFgOut = 0;
+            gFgActive = false;
+            gFgState = L"non disponibile";
+            AppendLog(L"[FSR 3] frame generation non disponibile: " + Widen(arg) +
+                      L". Controlla che i file amd_fidelityfx_*.dll siano accanto a uxplay.exe.");
+        }
+        ComposeOsd();
+        if (OsdWanted()) UpdateOsd();
+        return;
+    }
+    if (line.rfind("@@UPSCALE ", 0) == 0) {
+        std::string rest = line.substr(10);
+        char what[16] = {0}, from[32] = {0}, to[32] = {0};
+        sscanf(rest.c_str(), "%15s %31s %31s", what, from, to);
+        if (!strcmp(what, "on")) {
+            gUpState = L"attivo " + Widen(from) + L" → " + Widen(to);
+            AppendLog(L"[FSR 1] upscaling attivo: " + Widen(from) + L" → " + Widen(to));
+        } else if (!strcmp(what, "disabled")) gUpState = L"spento";
+        else if (!strcmp(what, "off")) gUpState = L"acceso, video non ingrandito", AppendLog(L"[FSR 1] upscaling pronto: si attiva quando il video (" + Widen(from) +
+                                                L") è mostrato più grande, per esempio a finestra grande o schermo intero");
+        else gUpState = L"non disponibile", AppendLog(L"[FSR 1] upscaling non disponibile (shader non compilato)");
+        ComposeOsd();
+        if (OsdWanted()) UpdateOsd();
+        return;
+    }
+    if (line.rfind("FSR warning", 0) == 0 || line.rfind("FSR error", 0) == 0) {
+        AppendLog(L"[FSR 3] " + Widen(line));
         return;
     }
     if (line.rfind("@@DISPLAY ", 0) == 0) {
@@ -775,7 +1036,7 @@ static void HandleLine(const std::string &line) {
     }
     if (line == "@@DISCONNECTED") {
         gRecentNetMins.clear();
-        ResetStatus(L"In attesa dell'iPhone…");
+        ResetStatus(WaitingText());
         UpdateOsd();
         return;
     }
@@ -840,12 +1101,19 @@ try {
   $profile = [Windows.Networking.Connectivity.NetworkInformation]::GetInternetConnectionProfile()
   if (-not $profile) { 'ERR Il PC non ha una connessione Internet da condividere: Windows la richiede per creare l''hotspot.'; exit 1 }
   $tm = [Windows.Networking.NetworkOperators.NetworkOperatorTetheringManager]::CreateFromConnectionProfile($profile)
-  if ($Action -eq 'start') {
+  if ($Action -like 'start*') {
+    # iPhone: 5 GHz (faster). Switch: 2.4 GHz, because the console does not see the Windows hotspot on 5 GHz.
     $cfg = $tm.GetCurrentAccessPointConfiguration()
+    $bands = [Windows.Networking.NetworkOperators.TetheringWiFiBand]
+    if ($Action -eq 'start24') { $want = $bands::TwoPointFourGigahertz; $wantName = '2,4 GHz' } else { $want = $bands::FiveGigahertz; $wantName = '5 GHz' }
     try {
-      $five = [Windows.Networking.NetworkOperators.TetheringWiFiBand]::FiveGigahertz
-      if ($cfg.IsBandSupported($five) -and $cfg.Band -ne $five) { $cfg.Band = $five; AwaitAction ($tm.ConfigureAccessPointAsync($cfg)) }
-    } catch { "WARN Banda 5 GHz non impostabile: $($_.Exception.Message)" }
+      if ($cfg.IsBandSupported($want) -and $cfg.Band -ne $want) {
+        $cfg.Band = $want
+        AwaitAction ($tm.ConfigureAccessPointAsync($cfg))
+        # a hotspot that is already on keeps its old band until it is restarted
+        if ($tm.TetheringOperationalState -eq 'On') { Await ($tm.StopTetheringAsync()) $resultType | Out-Null; Start-Sleep -Seconds 2 }
+      }
+    } catch { "WARN Banda $wantName non impostabile: $($_.Exception.Message)" }
     if ($tm.TetheringOperationalState -ne 'On') {
       $r = Await ($tm.StartTetheringAsync()) $resultType
       if ("$($r.Status)" -ne 'Success') { "ERR Windows non ha avviato l'hotspot: $($r.Status) $($r.AdditionalErrorMessage)"; exit 1 }
@@ -902,22 +1170,31 @@ static DWORD WINAPI HotspotThread(LPVOID param) {
     return 0;
 }
 
+// the Switch does not see the Windows hotspot on 5 GHz
+static void HotspotBandTip() {
+    AppendLog(L"[hotspot] l'hotspot del PC è a 5 GHz e la Switch non lo vede: disattiva e riattiva la modalità "
+              L"diretta con Sorgente Switch, e l'app lo porta a 2,4 GHz.");
+}
+
 static void ToggleHotspot() {
     if (gHotspotBusy) return;
     if (!gHotspotOn) {
+        const wchar_t *dev = IsSwitch() ? L"la Switch" : L"l'iPhone";
         int ok = MessageBoxW(hMain,
-            L"Il PC creerà una propria rete Wi-Fi (Hotspot mobile di Windows) a cui collegare l'iPhone: "
+            (std::wstring(L"Il PC creerà una propria rete Wi-Fi (Hotspot mobile di Windows) a cui collegare ") + dev + L": "
             L"il video non passa più dal router.\n\n"
-            L"• L'iPhone resta su Internet tramite la connessione del PC.\n"
-            L"• Se possibile la rete viene impostata a 5 GHz (modifica le impostazioni dell'hotspot di Windows).\n"
-            L"• Il ricevitore viene riavviato per farsi trovare sulla nuova rete.\n\nAttivare l'hotspot?",
+            L"• " + (IsSwitch() ? L"La Switch" : L"L'iPhone") + L" resta su Internet tramite la connessione del PC.\n"
+            + (IsSwitch() ? L"• La rete viene impostata a 2,4 GHz: la Switch non vede l'hotspot di Windows a 5 GHz "
+                            L"(modifica le impostazioni dell'hotspot di Windows).\n"
+                          : L"• Se possibile la rete viene impostata a 5 GHz (modifica le impostazioni dell'hotspot di Windows).\n") +
+            L"• Il ricevitore viene riavviato per farsi trovare sulla nuova rete.\n\nAttivare l'hotspot?").c_str(),
             L"Modalità diretta", MB_OKCANCEL | MB_ICONINFORMATION);
         if (ok != IDOK) return;
     }
     gHotspotBusy = true;
     EnableWindow(GetDlgItem(hMain, CTL_HOTSPOT), FALSE);
     SetText(CTL_HOTSPOT, gHotspotOn ? L"Spegnimento hotspot…" : L"Avvio hotspot…");
-    CreateThread(nullptr, 0, HotspotThread, (LPVOID)(gHotspotOn ? L"stop" : L"start"), 0, nullptr);
+    CreateThread(nullptr, 0, HotspotThread, (LPVOID)(gHotspotOn ? L"stop" : IsSwitch() ? L"start24" : L"start"), 0, nullptr);
 }
 
 static void HotspotResult(const std::string &out, bool silent) {
@@ -942,8 +1219,10 @@ static void HotspotResult(const std::string &out, bool silent) {
     gHotspotOn = (state == "On");
     if (!ssid.empty()) gHotspotSsid = ssid;
     SetText(CTL_HOTSPOT, gHotspotOn ? L"Disattiva modalità diretta" : L"Modalità diretta (hotspot PC)");
+    if (!band.empty()) gHotspotBand = band;
     if (silent) {  // startup check only: reflect the current state, no dialogs
         if (gHotspotOn) AppendLog(L"[hotspot] l'hotspot del PC è già attivo (rete \"" + Widen(ssid) + L"\")");
+        if (gHotspotOn && IsSwitch() && band == "FiveGigahertz") HotspotBandTip();
         return;
     }
     if (!err.empty()) {
@@ -956,12 +1235,17 @@ static void HotspotResult(const std::string &out, bool silent) {
     if (gHotspotOn) {
         AppendLog(L"[hotspot] attivo: rete \"" + Widen(ssid) + L"\", banda " + bandName);
         if (running) { AppendLog(L"[hotspot] riavvio del ricevitore sulla nuova rete…"); RestartReceiver(); }
-        MessageBoxW(hMain, (L"Hotspot attivo.\n\nSull'iPhone: Impostazioni → Wi-Fi → \"" + Widen(ssid) +
-                            L"\"\nPassword: " + Widen(pass) + L"\nBanda: " + bandName +
-                            L"\n\nPoi Centro di Controllo → Duplica schermo.").c_str(),
-                    L"Modalità diretta", MB_ICONINFORMATION);
+        std::wstring how = IsSwitch()
+            ? L"Sulla Switch: Impostazioni di sistema → Internet → Impostazioni Internet → \"" + Widen(ssid) +
+              L"\"\nPassword: " + Widen(pass) + L"\nBanda: " + bandName +
+              L"\n\nL'app trova la Switch da sola sulla nuova rete."
+            : L"Sull'iPhone: Impostazioni → Wi-Fi → \"" + Widen(ssid) +
+              L"\"\nPassword: " + Widen(pass) + L"\nBanda: " + bandName +
+              L"\n\nPoi Centro di Controllo → Duplica schermo.";
+        MessageBoxW(hMain, (L"Hotspot attivo.\n\n" + how).c_str(), L"Modalità diretta", MB_ICONINFORMATION);
     } else if (wasOn) {
-        AppendLog(L"[hotspot] disattivato: ricollega l'iPhone alla tua rete Wi-Fi.");
+        AppendLog(IsSwitch() ? L"[hotspot] disattivato: ricollega la Switch alla tua rete Wi-Fi."
+                             : L"[hotspot] disattivato: ricollega l'iPhone alla tua rete Wi-Fi.");
         RestartReceiver();
     }
     UpdateNetwork(false);
@@ -982,48 +1266,60 @@ static HWND Combo(int id, int x, int y, int w, std::initializer_list<std::wstrin
     return c;
 }
 
+#include "dlss_config.h"
+
 static const int kClientW = 772, kClientH = 712;
 
 static void BuildUi() {
     const int L = 12, R = 392, W = 368;
+    const int D = 30;  // left column below the receiver box, moved down by its extra "source" row
     // --- receiver
-    Group(L"Ricevitore", L, 8, W, 88);
-    Label(L"Nome sull'iPhone", L + 12, 30, 110);
-    Make(L"EDIT", g.name.c_str(), ES_AUTOHSCROLL | WS_TABSTOP, L + 125, 28, 230, 24, CTL_NAME, WS_EX_CLIENTEDGE);
-    Make(L"BUTTON", L"Richiedi PIN", BS_AUTOCHECKBOX | WS_TABSTOP, L + 12, 62, 110, 22, CTL_PIN_CHECK);
-    Make(L"EDIT", g.pin.c_str(), ES_NUMBER | WS_TABSTOP, L + 125, 60, 60, 24, CTL_PIN, WS_EX_CLIENTEDGE);
+    Group(L"Ricevitore", L, 8, W, 118);
+    Label(L"Sorgente", L + 12, 30, 110);
+    Combo(CTL_SOURCE, L + 125, 28, 230, { L"iPhone / iPad (AirPlay)", L"Nintendo Switch (CFW, via rete)" });
+    Label(L"Nome sull'iPhone", L + 12, 60, 110, CTL_LBL_NAME);
+    Make(L"EDIT", g.name.c_str(), ES_AUTOHSCROLL | WS_TABSTOP, L + 125, 58, 230, 24, CTL_NAME, WS_EX_CLIENTEDGE);
+    Make(L"EDIT", g.nxIp.c_str(), ES_AUTOHSCROLL | WS_TABSTOP, L + 125, 58, 230, 24, CTL_NXIP, WS_EX_CLIENTEDGE);
+    SendDlgItemMessageW(hMain, CTL_NXIP, EM_SETCUEBANNER, TRUE, (LPARAM)L"automatico (lascia vuoto)");
+    Make(L"BUTTON", L"Richiedi PIN", BS_AUTOCHECKBOX | WS_TABSTOP, L + 12, 92, 110, 22, CTL_PIN_CHECK);
+    Make(L"EDIT", g.pin.c_str(), ES_NUMBER | WS_TABSTOP, L + 125, 90, 60, 24, CTL_PIN, WS_EX_CLIENTEDGE);
     SendDlgItemMessageW(hMain, CTL_PIN, EM_LIMITTEXT, 4, 0);
+    Make(L"STATIC", L"Sulla console: Atmosphère + Switch Frame Tap o NXBeam.", SS_LEFT, L + 12, 94, 345, 20, CTL_NX_HINT);
 
     // --- video
-    Group(L"Video", L, 104, W, 232);
-    Label(L"Risoluzione", L + 12, 126, 110);
-    HWND res = Combo(CTL_RES, L + 125, 124, 230, {});
+    Group(L"Video", L, 104 + D, W, 258);
+    Label(L"Risoluzione", L + 12, 126 + D, 110);
+    HWND res = Combo(CTL_RES, L + 125, 124 + D, 230, {});
     for (auto &r : kRes) SendMessageW(res, CB_ADDSTRING, 0, (LPARAM)r.label);
-    Label(L"FPS massimi", L + 12, 156, 110);
-    Combo(CTL_FPS, L + 125, 154, 230, { L"30", L"60" });
-    Label(L"Codec", L + 12, 186, 110);
-    Combo(CTL_CODEC, L + 125, 184, 230, { L"H.265 + H.264 (consigliato)", L"Solo H.264 (max 1080p)" });
-    Label(L"Decodifica", L + 12, 216, 110);
-    Combo(CTL_ENGINE, L + 125, 214, 230, { L"GPU Direct3D 12 (consigliato)", L"GPU Direct3D 11", L"CPU (software)" });
-    Label(L"Adattamento", L + 12, 246, 110);
-    Combo(CTL_ASPECT, L + 125, 244, 230, { kAspectNames[0], kAspectNames[1], kAspectNames[2] });
-    Make(L"BUTTON", L"HDR 10-bit (serve H.265 e schermo HDR)", BS_AUTOCHECKBOX | WS_TABSTOP, L + 12, 278, 340, 22, CTL_HDR);
-    Make(L"BUTTON", L"Schermo intero all'avvio", BS_AUTOCHECKBOX | WS_TABSTOP, L + 12, 304, 180, 22, CTL_FULLSCREEN);
-    Make(L"BUTTON", L"Statistiche sul video (F1)", BS_AUTOCHECKBOX | WS_TABSTOP, L + 192, 304, 170, 22, CTL_OSD);
+    Label(L"FPS massimi", L + 12, 156 + D, 110);
+    Combo(CTL_FPS, L + 125, 154 + D, 230, { L"30", L"60" });
+    Label(L"Codec", L + 12, 186 + D, 110);
+    Combo(CTL_CODEC, L + 125, 184 + D, 230, { L"H.265 + H.264 (consigliato)", L"Solo H.264 (max 1080p)" });
+    Label(L"Decodifica", L + 12, 216 + D, 110);
+    Combo(CTL_ENGINE, L + 125, 214 + D, 230, { L"GPU Direct3D 12 (consigliato)", L"GPU Direct3D 11", L"CPU (software)" });
+    Label(L"Adattamento", L + 12, 246 + D, 110);
+    Combo(CTL_ASPECT, L + 125, 244 + D, 230, { kAspectNames[0], kAspectNames[1], kAspectNames[2] });
+    Make(L"BUTTON", L"HDR 10-bit (H.265 + schermo HDR)", BS_AUTOCHECKBOX | WS_TABSTOP, L + 12, 278 + D, 250, 22, CTL_HDR);
+    Make(L"BUTTON", L"DLSS 5…", BS_PUSHBUTTON | WS_TABSTOP, L + 270, 275 + D, 90, 26, CTL_DLSS);  // configurator
+    Make(L"BUTTON", L"Schermo intero all'avvio", BS_AUTOCHECKBOX | WS_TABSTOP, L + 12, 304 + D, 180, 22, CTL_FULLSCREEN);
+    Make(L"BUTTON", L"Statistiche sul video (F1)", BS_AUTOCHECKBOX | WS_TABSTOP, L + 192, 304 + D, 170, 22, CTL_OSD);
+    Make(L"BUTTON", L"Upscaling AMD FSR 1", BS_AUTOCHECKBOX | WS_TABSTOP, L + 12, 330 + D, 180, 22, CTL_UPSCALE);
+    Make(L"BUTTON", L"Frame generation FSR 3", BS_AUTOCHECKBOX | WS_TABSTOP, L + 192, 330 + D, 170, 22, CTL_FRAMEGEN);
+    const int E = D + 26;  // sections below the video box
 
     // --- latency
-    Group(L"Latenza", L, 344, W, 150);
-    Label(L"Modalità", L + 12, 366, 110);
-    Combo(CTL_LATENCY, L + 125, 364, 230, { L"Ultra – ritardo minimo (giochi)", L"Sincronizzata (uso generale)", L"Fluida con buffer (film)" });
-    Label(L"Buffer", L + 12, 396, 110);
-    HWND tb = Make(TRACKBAR_CLASSW, L"", TBS_HORZ | TBS_NOTICKS | WS_TABSTOP, L + 120, 394, 180, 26, CTL_BUFFER);
+    Group(L"Latenza", L, 344 + E, W, 150);
+    Label(L"Modalità", L + 12, 366 + E, 110);
+    Combo(CTL_LATENCY, L + 125, 364 + E, 230, { L"Ultra – ritardo minimo (giochi)", L"Sincronizzata (uso generale)", L"Fluida con buffer (film)" });
+    Label(L"Buffer", L + 12, 396 + E, 110);
+    HWND tb = Make(TRACKBAR_CLASSW, L"", TBS_HORZ | TBS_NOTICKS | WS_TABSTOP, L + 120, 394 + E, 180, 26, CTL_BUFFER);
     SendMessageW(tb, TBM_SETRANGE, TRUE, MAKELPARAM(5, 50));  // 50..500 ms in steps of 10
-    Label(L"", L + 305, 396, 55, CTL_BUFFER_VAL);
-    Make(L"STATIC", L"", SS_LEFT, L + 12, 426, 345, 64, CTL_LAT_HINT);
+    Label(L"", L + 305, 396 + E, 55, CTL_BUFFER_VAL);
+    Make(L"STATIC", L"", SS_LEFT, L + 12, 426 + E, 345, 64, CTL_LAT_HINT);
 
     // --- audio
-    Group(L"Audio", L, 502, W, 56);
-    Make(L"BUTTON", L"Riproduci l'audio sul PC", BS_AUTOCHECKBOX | WS_TABSTOP, L + 12, 526, 300, 22, CTL_AUDIO);
+    Group(L"Audio", L, 502 + E, W, 56);
+    Make(L"BUTTON", L"Riproduci l'audio sul PC", BS_AUTOCHECKBOX | WS_TABSTOP, L + 12, 526 + E, 300, 22, CTL_AUDIO);
 
     // --- status
     Group(L"Stato", R, 8, W, 374);
@@ -1032,24 +1328,20 @@ static void BuildUi() {
     int ids[] = { CTL_ST_STATE, CTL_ST_DEVICE, CTL_ST_NET, CTL_ST_CODEC, CTL_ST_RES, CTL_ST_COLOR, CTL_ST_HDR,
                   CTL_ST_BITRATE, CTL_ST_FPS, CTL_ST_GAP, CTL_ST_PC, CTL_ST_DROP };
     for (int i = 0; i < 12; i++) {
-        Label(names[i], R + 12, 28 + i * 26, 85);
+        Label(names[i], R + 12, 28 + i * 26, 85, ids[i] == CTL_ST_GAP ? CTL_LBL_GAP : -1);
         Label(L"—", R + 100, 28 + i * 26, 262, ids[i]);
     }
     SendDlgItemMessageW(hMain, CTL_ST_STATE, WM_SETFONT, (WPARAM)hFontBold, TRUE);
-    Make(L"STATIC", L"Il bitrate lo decide l'iPhone (in base a risoluzione, FPS e rete): qui vedi quello reale.",
-         SS_LEFT, R + 12, 344, 345, 34, -1);
+    Make(L"STATIC", L"", SS_LEFT, R + 12, 344, 345, 34, CTL_BITRATE_NOTE);
 
     Make(L"BUTTON", L"Avvia ricevitore", BS_DEFPUSHBUTTON | WS_TABSTOP, R, 390, 180, 40, CTL_START);
     Make(L"BUTTON", L"Ferma", BS_PUSHBUTTON | WS_TABSTOP, R + 188, 390, 180, 40, CTL_STOP);
     Make(L"BUTTON", L"Sblocca firewall", BS_PUSHBUTTON | WS_TABSTOP, R, 436, 140, 30, CTL_FIREWALL);
     Make(L"BUTTON", L"Modalità diretta (hotspot PC)", BS_PUSHBUTTON | WS_TABSTOP, R + 148, 436, 220, 30, CTL_HOTSPOT);
-    Make(L"STATIC",
-         L"Sull'iPhone: Centro di Controllo → Duplica schermo → scegli il nome. Stessa rete o modalità diretta.\n"
-         L"Nella finestra video: F11 / doppio clic schermo intero · Esc esci · F1 statistiche · F2 adattamento",
-         SS_LEFT, R, 476, 368, 90, -1);
+    Make(L"STATIC", L"", SS_LEFT, R, 476, 368, 112, CTL_HELP);
 
     // --- log
-    hLog = Make(L"EDIT", L"", ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL, L, 570, 748, 132, CTL_LOG, WS_EX_CLIENTEDGE);
+    hLog = Make(L"EDIT", L"", ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL, L, 624, 748, 80, CTL_LOG, WS_EX_CLIENTEDGE);
 
     // apply settings
     Check(CTL_PIN_CHECK, g.usePin);
@@ -1059,13 +1351,19 @@ static void BuildUi() {
     ComboSet(CTL_ENGINE, g.engine);
     ComboSet(CTL_ASPECT, g.aspect);
     Check(CTL_HDR, g.hdr);
+    Check(CTL_UPSCALE, g.upscale);
+    Check(CTL_FRAMEGEN, g.framegen);
     Check(CTL_FULLSCREEN, g.fullscreen);
     Check(CTL_OSD, g.osd);
     ComboSet(CTL_LATENCY, g.latency);
     SendMessageW(tb, TBM_SETPOS, TRUE, g.bufferMs / 10);
     Check(CTL_AUDIO, g.audio);
+    ComboSet(CTL_SOURCE, g.source);
     SetSettingsEnabled(true);
+    ApplySourceUi();
     ResetStatus(L"Fermo");
+    std::wstring dl = dlss::Summary();
+    if (!dl.empty()) AppendLog(dl);
 }
 
 // ------------------------------------------------------------------ window proc
@@ -1077,13 +1375,16 @@ static LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
         else if (id == CTL_STOP) StopReceiver();
         else if (id == CTL_FIREWALL) OpenFirewall();
         else if (id == CTL_HOTSPOT) ToggleHotspot();
+        else if (id == CTL_DLSS) dlss::Open();
         else if (id == CTL_FULLSCREEN && running) {
             Check(CTL_FULLSCREEN, !Checked(CTL_FULLSCREEN));  // undo the auto-check: it's a live toggle now
             SendCmd("prop fullscreen toggle");
         }
         else if (id == CTL_OSD) SetOsd(Checked(CTL_OSD));
         else if (id == CTL_ASPECT && code == CBN_SELCHANGE) SetAspect(ComboSel(CTL_ASPECT));
-        else if ((code == CBN_SELCHANGE) || id == CTL_PIN_CHECK || id == CTL_HDR) UpdateDependentControls();
+        else if (id == CTL_SOURCE && code == CBN_SELCHANGE) ApplySourceUi();
+        else if ((code == CBN_SELCHANGE) || id == CTL_PIN_CHECK || id == CTL_HDR || id == CTL_UPSCALE || id == CTL_FRAMEGEN)
+            UpdateDependentControls();
         return 0;
     }
     case WM_HSCROLL:
@@ -1093,7 +1394,7 @@ static LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
         if (wp == NET_TIMER && running) UpdateNetwork(false);
         if (wp == VIDEO_TIMER && running) {
             if (g.aspect == 1) ApplyAspect(false);  // window resized / fullscreen toggled
-            if (g.osd) UpdateOsd();
+            if (OsdWanted() || IsWindowVisible(hOsd)) UpdateOsd();  // also hides it when an F3/F4 flash ends
         }
         return 0;
     case WM_CTLCOLORSTATIC: {
@@ -1234,7 +1535,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int show) {
     RECT rc = { 0, 0, S(kClientW), S(kClientH) };
     DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
     AdjustWindowRect(&rc, style, FALSE);
-    hMain = CreateWindowExW(0, wc.lpszClassName, L"Infinite Mirror — ricevitore AirPlay per Windows", style,
+    hMain = CreateWindowExW(0, wc.lpszClassName, L"Infinite Mirror — iPhone e Nintendo Switch su Windows", style,
                             CW_USEDEFAULT, CW_USEDEFAULT, rc.right - rc.left, rc.bottom - rc.top,
                             nullptr, nullptr, hi, nullptr);
     BuildUi();

@@ -49,9 +49,29 @@ add_library( renderers
              STATIC
              audio_renderer.c
              video_renderer.c
-             mux_renderer.c )
+             mux_renderer.c
+             nx_source.c )
 
 target_link_libraries ( renderers PUBLIC airplay )
+
+# Infinite Mirror: own Direct3D 12 presenter (imd3d12sink) with AMD FSR 3 frame generation and FSR 1 upscaling
+if ( WIN32 )
+  pkg_check_modules( GSTD3D12 gstreamer-d3d12-1.0>=1.26 )
+  if ( GSTD3D12_FOUND )
+    target_sources( renderers PRIVATE im_presenter.cpp )
+    # AMD FSR 1 (MIT): the shader sources are compiled at run time, so embed them as strings
+    set( IM_FSR1_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../third_party/fsr1 )
+    set_property( DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${IM_FSR1_DIR}/ffx_a.h ${IM_FSR1_DIR}/ffx_fsr1.h )
+    file( READ ${IM_FSR1_DIR}/ffx_a.h IM_FFX_A )
+    file( READ ${IM_FSR1_DIR}/ffx_fsr1.h IM_FFX_FSR1 )
+    file( WRITE ${CMAKE_CURRENT_BINARY_DIR}/im_fsr1_src.h
+          "static const char kFfxA[] = R\"FFXSRC(${IM_FFX_A})FFXSRC\";\nstatic const char kFfxFsr1[] = R\"FFXSRC(${IM_FFX_FSR1})FFXSRC\";\n" )
+    target_include_directories( renderers PRIVATE ${GSTD3D12_INCLUDE_DIRS} ${IM_FSR1_DIR} ${CMAKE_CURRENT_BINARY_DIR}
+                                ${CMAKE_CURRENT_SOURCE_DIR}/../third_party/fidelityfx/include )
+    target_link_libraries( renderers PUBLIC ${GSTD3D12_LINK_LIBRARIES} d3d12 dxgi d3dcompiler )
+    target_compile_definitions( renderers PRIVATE HAVE_IM_PRESENTER )
+  endif()
+endif()
 
 # hacks to fix cmake confusion due to links in path with macOS FrameWorks
 
