@@ -85,7 +85,7 @@ I valori dipendono da iPhone, rete e PC: l'app li mostra per la tua configurazio
 
 ## Come si usa
 
-1. **[Scarica l'ultima versione](https://github.com/rikyroky91-commits/infinite-mirror/releases/latest)** (`InfiniteMirror-…-windows-x64.zip`, circa 70 MB) ed estrai la cartella dove vuoi. In alternativa compilala (vedi sotto).
+1. **[Scarica l'ultima versione](https://github.com/rikyroky91-commits/infinite-mirror/releases/latest)** (`InfiniteMirror-…-windows-x64.zip`, circa 90 MB) ed estrai la cartella dove vuoi. In alternativa compilala (vedi sotto).
 2. Apri `InfiniteMirror.exe` e la prima volta premi **Sblocca firewall**. L'app non è firmata digitalmente: se Windows mostra "Windows ha protetto il PC", scegli *Ulteriori informazioni → Esegui comunque*.
 3. Premi **Avvia ricevitore**.
 4. Sull'iPhone: Centro di Controllo → **Duplica schermo** → scegli *Infinite Mirror*.
