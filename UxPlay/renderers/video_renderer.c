@@ -873,7 +873,7 @@ uint64_t video_renderer_render_buffer(unsigned char* data, int *data_len, int *n
             /* sink does not sync (sync=false): PTS only carries the arrival time for the
              * PC-delay measurement in measure_pc_delay() */
             gint64 now = g_get_real_time() * 1000;
-            if (!gui_pts_origin) gui_pts_origin = now;
+            if (!gui_pts_origin || now < gui_pts_origin) gui_pts_origin = now;
             GST_BUFFER_PTS(buffer) = (GstClockTime) (now - gui_pts_origin);
         }
         gst_buffer_fill(buffer, 0, data, *data_len);

@@ -38,6 +38,10 @@ int nx_source_run(logger_t *logger, const nx_options_t *options);
 /* asks the console for a keyframe (thread-safe; no-op when not connected) */
 void nx_source_request_keyframe(void);
 
+/* asks the Nintendo Switch source to stop and exit cleanly (thread-safe) */
+void nx_source_quit(void);
+bool nx_source_quit_requested(void);
+
 #ifdef __cplusplus
 }
 #endif

@@ -41,11 +41,21 @@ static GpuInfo DetectGpu() {
         g.name = d.Description;
         g.nvidia = d.VendorId == 0x10DE;
         if (g.nvidia) {
-            // RTX model numbers: 2xxx Turing, 3xxx Ampere, 4xxx Ada, 5xxx Blackwell
+            // RTX model numbers: 2xxx Turing, 3xxx Ampere, 4xxx Ada, 5xxx Blackwell; also workstation RTX names
             size_t p = g.name.find(L"RTX ");
             if (p != std::wstring::npos) {
-                int n = _wtoi(g.name.c_str() + p + 4);
-                if (n >= 2000 && n < 10000) g.rtx = (n / 1000) * 10;
+                const wchar_t *rest = g.name.c_str() + p + 4;
+                int n = _wtoi(rest);
+                if (n >= 2000 && n < 10000) {
+                    if (g.name.find(L" Ada") != std::wstring::npos) g.rtx = 40;
+                    else g.rtx = (n / 1000) * 10;
+                } else if (wcsncmp(rest, L"PRO ", 4) == 0) {
+                    g.rtx = 50;
+                } else if (rest[0] == L'A' && iswdigit(rest[1])) {
+                    g.rtx = 30;
+                } else if (g.name.find(L"Quadro RTX") != std::wstring::npos) {
+                    g.rtx = 20;
+                }
             }
         }
         if (best.name.empty() || (g.nvidia && !best.nvidia) || (g.rtx > best.rtx)) best = g;
@@ -296,10 +306,10 @@ static void Open() {
     AdjustWindowRect(&rc, style, FALSE);
     GetWindowRect(hMain, &mr);
     int w = rc.right - rc.left, h = rc.bottom - rc.top;
-    EnableWindow(hMain, FALSE);   // modal: back to the main window only through Chiudi
-    CreateWindowExW(WS_EX_DLGMODALFRAME, L"InfiniteMirrorDlss", L"Configuratore DLSS 5", style | WS_VISIBLE,
+    HWND hw = CreateWindowExW(WS_EX_DLGMODALFRAME, L"InfiniteMirrorDlss", L"Configuratore DLSS 5", style | WS_VISIBLE,
                     mr.left + (mr.right - mr.left - w) / 2, mr.top + (mr.bottom - mr.top - h) / 2, w, h,
                     hMain, nullptr, hInst, nullptr);
+    if (hw) EnableWindow(hMain, FALSE);   // modal: back to the main window only through Chiudi
 }
 
 // short summary for the main window's log at startup

@@ -183,6 +183,7 @@ public:
     void SetUpscaling (bool on);
     void SetFrameGeneration (bool on);
     bool Closed () const { return closed; }
+    bool Fullscreen () const { return fullscreen.load(); }
 
 private:
     static const UINT kBuffers = 3;
@@ -262,7 +263,7 @@ private:
     std::atomic<int> client_w{0}, client_h{0};
     std::atomic<bool> resize_pending{false};
     std::atomic<bool> closed{false};
-    bool fullscreen = false;
+    std::atomic<bool> fullscreen{false};
     RECT saved_rect = {};
     LONG saved_style = 0;
     std::wstring title;
@@ -699,11 +700,16 @@ bool Presenter::CreateFrameGeneration (int w, int h) {
     rd.MipLevels = 1;
     rd.SampleDesc.Count = 1;
     rd.Format = DXGI_FORMAT_R32_FLOAT;
-    dev->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, NULL,
-                                 IID_PPV_ARGS(&fg_depth));
+    HRESULT hr_d = dev->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                                NULL, IID_PPV_ARGS(&fg_depth));
     rd.Format = DXGI_FORMAT_R16G16_FLOAT;
-    dev->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, NULL,
-                                 IID_PPV_ARGS(&fg_motion));
+    HRESULT hr_m = dev->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                                NULL, IID_PPV_ARGS(&fg_motion));
+    if (FAILED(hr_d) || FAILED(hr_m) || !fg_depth || !fg_motion) {
+        DestroyFrameGeneration();
+        report("@@FG unavailable out of video memory");
+        return false;
+    }
 
     if (!fg_announced) {
         ffxQueryGetProviderVersion pv = {};
@@ -767,8 +773,7 @@ void Presenter::Resize (int w, int h) {
         bb_w = w;
         bb_h = h;
     }
-    GetBuffers();
-    if (had_fg) CreateFrameGeneration(bb_w, bb_h);
+    if (GetBuffers() && had_fg) CreateFrameGeneration(bb_w, bb_h);
 }
 
 bool Presenter::EnsureSource (int w, int h, DXGI_FORMAT format) {
@@ -833,7 +838,7 @@ void Presenter::Render (GstD3D12Frame *frame) {
     int a = allocator_index;
     if (fence->GetCompletedValue() < allocator_fence[a]) {
         fence->SetEventOnCompletion(allocator_fence[a], fence_event);
-        WaitForSingleObject(fence_event, 1000);
+        if (WaitForSingleObject(fence_event, 1000) != WAIT_OBJECT_0) return;
     }
     gst_clear_buffer(&held[a]);
     allocators[a]->Reset();
@@ -916,6 +921,7 @@ void Presenter::Render (GstD3D12Frame *frame) {
 
     UINT index = swap->GetCurrentBackBufferIndex();
     ID3D12Resource *target = back[index].Get();
+    if (!target) return;
     barrier(list.Get(), target, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET);
     D3D12_CPU_DESCRIPTOR_HANDLE rtv = rtv_heap->GetCPUDescriptorHandleForHeapStart();
     rtv.ptr += (SIZE_T) index * rtv_size;
@@ -1239,7 +1245,9 @@ static void im_sink_get_property (GObject *object, guint id, GValue *value, GPar
     ImSink *self = IM_SINK(object);
     g_mutex_lock(&self->lock);
     switch (id) {
-    case PROP_FULLSCREEN: g_value_set_boolean(value, self->fullscreen); break;
+    case PROP_FULLSCREEN:
+        g_value_set_boolean(value, self->presenter ? self->presenter->Fullscreen() : self->fullscreen);
+        break;
     case PROP_FORCE_ASPECT_RATIO: g_value_set_boolean(value, self->keep_aspect); break;
     case PROP_SCALE_X: g_value_set_float(value, self->scale_x); break;
     case PROP_SCALE_Y: g_value_set_float(value, self->scale_y); break;

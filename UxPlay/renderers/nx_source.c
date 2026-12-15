@@ -75,7 +75,9 @@ typedef int nx_sock_t;
 static logger_t *logger = NULL;
 static nx_options_t opt;
 static GMainLoop *loop = NULL;
+static GMutex loop_lock;
 static volatile gint stop_flag = 0;
+static volatile gint quit_flag = 0;
 
 static GMutex sock_lock;
 static nx_sock_t cur_sock = NX_BAD_SOCK;
@@ -206,7 +208,18 @@ static int local_addresses(uint32_t *out, int max) {
         if (rc != ERROR_BUFFER_OVERFLOW) break;
     }
     for (IP_ADAPTER_ADDRESSES *a = list; a && n < max; a = a->Next) {
-        if (a->OperStatus != IfOperStatusUp || a->IfType == IF_TYPE_SOFTWARE_LOOPBACK) continue;
+        if (a->OperStatus != IfOperStatusUp || a->IfType == IF_TYPE_SOFTWARE_LOOPBACK || a->IfType == IF_TYPE_TUNNEL) continue;
+        if (a->Description && !wcsstr(a->Description, L"Wi-Fi Direct Virtual")) {
+            static const wchar_t *const skip[] = {
+                L"WSL", L"Hyper-V", L"vEthernet", L"Docker", L"VirtualBox", L"VMware",
+                L"WireGuard", L"Tailscale", L"Wintun", L"TAP-", L"ZeroTier", L"OpenVPN"
+            };
+            bool virt = false;
+            for (size_t i = 0; i < sizeof(skip) / sizeof(skip[0]); i++) {
+                if (wcsstr(a->Description, skip[i])) { virt = true; break; }
+            }
+            if (virt) continue;
+        }
         for (IP_ADAPTER_UNICAST_ADDRESS *u = a->FirstUnicastAddress; u && n < max; u = u->Next) {
             struct sockaddr_in *sa = (struct sockaddr_in *) u->Address.lpSockaddr;
             if (sa->sin_family != AF_INET) continue;
@@ -368,6 +381,29 @@ static bool send_msg(const char *m, int len) {
 
 void nx_source_request_keyframe(void) {
     send_msg("SFTK", 4);
+}
+
+static gboolean quit_loop_idle(gpointer data) {
+    g_main_loop_quit((GMainLoop *) data);
+    return G_SOURCE_REMOVE;
+}
+
+void nx_source_quit(void) {
+    g_atomic_int_set(&quit_flag, 1);
+    g_atomic_int_set(&stop_flag, 1);
+    g_mutex_lock(&sock_lock);
+    if (cur_sock != NX_BAD_SOCK) shutdown(cur_sock, 2);
+    g_mutex_unlock(&sock_lock);
+    g_mutex_lock(&loop_lock);
+    if (loop) {
+        g_main_loop_ref(loop);
+        g_idle_add_full(G_PRIORITY_DEFAULT_IDLE, quit_loop_idle, loop, (GDestroyNotify) g_main_loop_unref);
+    }
+    g_mutex_unlock(&loop_lock);
+}
+
+bool nx_source_quit_requested(void) {
+    return g_atomic_int_get(&quit_flag) != 0;
 }
 
 /* reads exactly len bytes. idle_ok: the first byte may take any time (console idle, no game),
@@ -553,7 +589,7 @@ static void nx_hrd(nx_bits_t *r) {
 }
 
 /* rewrites one SPS NAL (header byte + escaped payload) into out; returns the new size or 0 if unchanged */
-static size_t nx_fix_sps(const uint8_t *nal, size_t len, uint8_t *out, uint32_t *old_value) {
+static size_t nx_fix_sps(const uint8_t *nal, size_t len, uint8_t *out, size_t out_size, uint32_t *old_value) {
     static uint8_t rbsp[1024], bits[1024];
     if (len < 4 || len > sizeof(rbsp)) return 0;
     size_t rn = 0;
@@ -629,10 +665,16 @@ static size_t nx_fix_sps(const uint8_t *nal, size_t len, uint8_t *out, uint32_t 
     size_t bn = (bp + 7) / 8;
     if (bn + 8 > sizeof(bits)) return 0;
 
+    if (out_size < 1) return 0;
     size_t on = 0;
     out[on++] = nal[0];
     for (size_t i = 0, z = 0; i < bn; i++) {              /* add emulation prevention bytes back */
-        if (z >= 2 && bits[i] <= 3) { out[on++] = 3; z = 0; }
+        if (z >= 2 && bits[i] <= 3) {
+            if (on >= out_size) return 0;
+            out[on++] = 3;
+            z = 0;
+        }
+        if (on >= out_size) return 0;
         out[on++] = bits[i];
         z = bits[i] == 0 ? z + 1 : 0;
     }
@@ -650,9 +692,10 @@ static uint8_t *nx_fix_au(uint8_t *data, uint32_t *n) {
         if (data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 && (data[i + 3] & 31) == 7) { any = true; break; }
     }
     if (!any) return data;
-    if (fixed_size < (size_t) len + 256) {
+    size_t need = (size_t) len + (size_t) len / 3 + 4096;
+    if (fixed_size < need) {
         g_free(fixed);
-        fixed_size = (size_t) len + 4096;
+        fixed_size = need;
         fixed = (uint8_t *) g_malloc(fixed_size);
     }
     size_t on = 0;
@@ -665,10 +708,12 @@ static uint8_t *nx_fix_au(uint8_t *data, uint32_t *n) {
         while (j + 3 <= len && !(data[j] == 0 && data[j + 1] == 0 && (data[j + 2] == 1 ||
                (data[j + 2] == 0 && j + 3 < len && data[j + 3] == 1)))) j++;
         uint32_t end = j + 3 <= len ? j : len;
+        size_t nal_len = (size_t) (end - start);
+        if (on + 4 + nal_len + 64 > fixed_size) return data; /* never write past fixed_size */
         memcpy(fixed + on, "\0\0\0\1", 4);
         on += 4;
         uint32_t old = 0;
-        size_t fn = (data[start] & 31) == 7 ? nx_fix_sps(data + start, end - start, fixed + on, &old) : 0;
+        size_t fn = (data[start] & 31) == 7 ? nx_fix_sps(data + start, nal_len, fixed + on, fixed_size - on, &old) : 0;
         if (fn) {
             on += fn;
             changed = true;
@@ -678,11 +723,10 @@ static uint8_t *nx_fix_au(uint8_t *data, uint32_t *n) {
                            "(so the hardware decoder does not hold every frame)", old, NX_DPB_FRAMES);
             }
         } else {
-            memcpy(fixed + on, data + start, end - start);
-            on += end - start;
+            memcpy(fixed + on, data + start, nal_len);
+            on += nal_len;
         }
         i = end;
-        if (on + 64 > fixed_size) return data;            /* should not happen: keep the original */
     }
     if (!changed) return data;
     *n = (uint32_t) on;
@@ -859,14 +903,16 @@ int nx_source_run(logger_t *render_logger, const nx_options_t *options) {
     logger = render_logger;
     opt = *options;
     if (!opt.target || !*opt.target) opt.target = "auto";
-    g_atomic_int_set(&stop_flag, 0);
+    g_atomic_int_set(&stop_flag, g_atomic_int_get(&quit_flag) ? 1 : 0);
     video_chosen = false;
     cur_w = cur_h = 0;
 #ifdef _WIN32
     WSADATA wsa;
     WSAStartup(MAKEWORD(2, 2), &wsa);
 #endif
+    g_mutex_lock(&loop_lock);
     loop = g_main_loop_new(NULL, FALSE);
+    g_mutex_unlock(&loop_lock);
     guint vwatch = video_renderer_listen(loop, 0);
     audio_init();
     guint awatch = 0;
@@ -878,7 +924,9 @@ int nx_source_run(logger_t *render_logger, const nx_options_t *options) {
     logger_log(logger, LOGGER_INFO, "Nintendo Switch source: %s", opt.target);
     GThread *reader = g_thread_new("nx-reader", reader_thread, NULL);
 
-    g_main_loop_run(loop);   /* ends when the video window is closed or the pipeline fails */
+    if (!nx_source_quit_requested()) {
+        g_main_loop_run(loop);   /* ends when the video window is closed or the pipeline fails */
+    }
 
     g_atomic_int_set(&stop_flag, 1);
     g_mutex_lock(&sock_lock);
@@ -888,8 +936,11 @@ int nx_source_run(logger_t *render_logger, const nx_options_t *options) {
     if (vwatch) g_source_remove(vwatch);
     if (awatch) g_source_remove(awatch);
     audio_destroy();
-    g_main_loop_unref(loop);
+    g_mutex_lock(&loop_lock);
+    GMainLoop *old_loop = loop;
     loop = NULL;
+    g_mutex_unlock(&loop_lock);
+    g_main_loop_unref(old_loop);
 #ifdef _WIN32
     WSACleanup();
 #endif

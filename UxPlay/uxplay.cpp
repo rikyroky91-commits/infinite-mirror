@@ -2904,16 +2904,32 @@ extern "C" void audio_process (void *cls, raop_ntp_t *ntp, audio_decode_struct *
     }
 }
 
+static void request_gui_quit () {
+    if (!nx_target.empty()) {
+        nx_source_quit();
+    } else {
+#ifdef _WIN32
+        if (gmainloop) g_idle_add(handle_signal, NULL);
+#else
+        if (gmainloop) g_idle_add(sigint_callback, gmainloop);
+#endif
+    }
+}
+
 /* Infinite Mirror GUI: commands arrive on stdin, one per line.
  *   prop <name> <value>   set a property of the video sink(s), e.g. "prop force-aspect-ratio false",
- *                         "prop scale-x 1.4", "prop fullscreen toggle"                          */
+ *                         "prop scale-x 1.4", "prop fullscreen toggle"
+ *   quit                  shut down the receiver cleanly                                          */
 static void *gui_command_thread (void *arg) {
     char line[512];
     while (fgets(line, sizeof(line), stdin)) {
         line[strcspn(line, "\r\n")] = '\0';
         int keep = 1;
         double sx = 1.0, sy = 1.0;
-        if (!strcmp(line, "nx key")) {
+        if (!strcmp(line, "quit")) {
+            request_gui_quit();
+            return NULL;
+        } else if (!strcmp(line, "nx key")) {
             nx_source_request_keyframe();
         } else if (sscanf(line, "aspect %d %lf %lf", &keep, &sx, &sy) == 3) {
             video_renderer_gui_set_aspect(keep ? TRUE : FALSE, sx, sy);
@@ -2926,6 +2942,7 @@ static void *gui_command_thread (void *arg) {
             }
         }
     }
+    request_gui_quit();
     return NULL;
 }
 
@@ -3844,7 +3861,9 @@ int main (int argc, char *argv[]) {
         nxo.audio_delay_ns = audio_delay_aac;
         nxo.jitter_ms = gui_audio_jitter_ms ? gui_audio_jitter_ms : 40;
         nxo.stats = gui_stats;
+        int consecutive_errors = 0;
         while (true) {
+            gint64 t0 = g_get_monotonic_time();
             video_renderer_init(render_logger, server_name.c_str(), videoflip, video_parser.c_str(), "",
                                 video_decoder.c_str(), video_converter.c_str(), videosink.c_str(),
                                 videosink_options.c_str(), fullscreen, video_sync, false, false,
@@ -3853,7 +3872,19 @@ int main (int argc, char *argv[]) {
             nx_source_run(render_logger, &nxo);
             bool closed = video_renderer_window_was_closed();
             video_renderer_destroy();
-            if (closed) break;
+            if (closed || nx_source_quit_requested()) break;
+            if (g_get_monotonic_time() - t0 < 5000000) {
+                consecutive_errors++;
+                if (consecutive_errors >= 5) {
+                    LOGE("Nintendo Switch: la pipeline video non parte dopo %d tentativi consecutivi, uscita",
+                         consecutive_errors);
+                    logger_destroy(render_logger);
+                    exit(1);
+                }
+                g_usleep(1000000);
+            } else {
+                consecutive_errors = 0;
+            }
             LOGI("video pipeline stopped: restarting the Nintendo Switch source");
         }
         logger_destroy(render_logger);

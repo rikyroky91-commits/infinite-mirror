@@ -106,6 +106,7 @@ static bool gRestartPending = false;        // start again as soon as the curren
 static std::string gHotspotSsid;
 static std::string gHotspotBand;            // band reported by Windows, e.g. "FiveGigahertz"
 static std::string gHotspotIp;              // PC address on its own hotspot (usually 192.168.137.1)
+static std::string gLastLocalIp;            // PC IP reported by uxplay ("Local : <ip>") for network diagnostics
 
 static int S(int v) { return MulDiv(v, dpi, 96); }
 
@@ -158,7 +159,21 @@ static void AppendLog(const std::wstring &line) {
 static std::wstring Quote(const std::wstring &a) {
     if (!a.empty() && a.find_first_of(L" \t\"") == std::wstring::npos) return a;
     std::wstring r = L"\"";
-    for (wchar_t c : a) { if (c == L'"') r += L'\\'; r += c; }
+    size_t bs = 0;
+    for (wchar_t c : a) {
+        if (c == L'\\') {
+            bs++;
+        } else if (c == L'"') {
+            r.append(bs * 2 + 1, L'\\');
+            r += L'"';
+            bs = 0;
+        } else {
+            r.append(bs, L'\\');
+            r += c;
+            bs = 0;
+        }
+    }
+    r.append(bs * 2, L'\\');
     return r + L"\"";
 }
 
@@ -334,16 +349,40 @@ static void ResetStatus(const wchar_t *state) {
 static std::wstring DescribeNetwork(bool *warn) {
     *warn = false;
     if (gHotspotOn) return L"Hotspot diretto del PC (senza router)";
-    DWORD ifIndex = 0;
-    if (GetBestInterface(inet_addr("192.168.1.1"), &ifIndex) != NO_ERROR) return L"non rilevata";
+    const ULONG flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
     ULONG len = 0;
-    GetAdaptersAddresses(AF_INET, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER, nullptr, nullptr, &len);
+    GetAdaptersAddresses(AF_UNSPEC, flags, nullptr, nullptr, &len);
     std::vector<BYTE> buf(len ? len : 1);
     auto *list = (IP_ADAPTER_ADDRESSES *)buf.data();
-    if (GetAdaptersAddresses(AF_INET, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER, nullptr, list, &len) != NO_ERROR)
+    if (GetAdaptersAddresses(AF_UNSPEC, flags, nullptr, list, &len) != NO_ERROR)
         return L"non rilevata";
-    for (auto *a = list; a; a = a->Next) {
-        if (a->IfIndex != ifIndex) continue;
+
+    IP_ADAPTER_ADDRESSES *match = nullptr;
+    if (!gLastLocalIp.empty()) {
+        std::string want = gLastLocalIp;
+        size_t pct = want.find('%');
+        if (pct != std::string::npos) want.resize(pct);
+        for (auto *a = list; a && !match; a = a->Next) {
+            if (a->OperStatus != IfOperStatusUp) continue;
+            for (auto *u = a->FirstUnicastAddress; u; u = u->Next) {
+                char s[64] = {0};
+                int fam = u->Address.lpSockaddr->sa_family;
+                if (fam != AF_INET && fam != AF_INET6) continue;
+                const void *addr = fam == AF_INET ? (const void *)&((sockaddr_in *)u->Address.lpSockaddr)->sin_addr
+                                                 : (const void *)&((sockaddr_in6 *)u->Address.lpSockaddr)->sin6_addr;
+                if (inet_ntop(fam, addr, s, sizeof s) && _stricmp(s, want.c_str()) == 0) { match = a; break; }
+            }
+        }
+    }
+    if (!match) {
+        DWORD ifIndex = 0;
+        if (GetBestInterface(inet_addr("192.168.1.1"), &ifIndex) != NO_ERROR) return L"non rilevata";
+        for (auto *a = list; a; a = a->Next) {
+            if (a->IfIndex == ifIndex) { match = a; break; }
+        }
+    }
+    if (match) {
+        auto *a = match;
         if (a->IfType != IF_TYPE_IEEE80211) return L"Cavo Ethernet (ottimo)";
         std::wstring out = L"Wi-Fi";
         HANDLE wlan = nullptr; DWORD ver = 0;
@@ -545,7 +584,10 @@ static LRESULT CALLBACK KeyboardHook(int code, WPARAM wp, LPARAM lp) {
         const KBDLLHOOKSTRUCT *k = (const KBDLLHOOKSTRUCT *)lp;
         DWORD vk = k->vkCode & 0xff;
         bool down = (wp == WM_KEYDOWN || wp == WM_SYSKEYDOWN);
-        if (vk == VK_F11 || vk == VK_F1 || vk == VK_F2 || vk == VK_F3 || vk == VK_F4 || vk == VK_ESCAPE) {
+        bool mod = (k->flags & LLKHF_ALTDOWN) ||
+                   (GetAsyncKeyState(VK_CONTROL) & 0x8000) ||
+                   (GetAsyncKeyState(VK_SHIFT) & 0x8000);
+        if (!mod && (vk == VK_F11 || vk == VK_F1 || vk == VK_F2 || vk == VK_F3 || vk == VK_F4 || vk == VK_ESCAPE)) {
             DWORD pid = 0;
             GetWindowThreadProcessId(GetForegroundWindow(), &pid);
             bool onVideo = pid == child.dwProcessId;
@@ -770,7 +812,7 @@ static void StartReceiver() {
     }
     AssignProcessToJobObject(hJob, child.hProcess);  // receiver dies with the app
     ResumeThread(child.hThread);
-    CreateThread(nullptr, 0, ReaderThread, nullptr, 0, nullptr);
+    if (HANDLE hReader = CreateThread(nullptr, 0, ReaderThread, nullptr, 0, nullptr)) CloseHandle(hReader);
     running = true;
     gAppliedAspect.clear();
     gSwitchHint720 = false;
@@ -781,9 +823,29 @@ static void StartReceiver() {
     SetTimer(hMain, VIDEO_TIMER, 250, nullptr);
 }
 
+static DWORD WINAPI StopWaiterThread(LPVOID param) {
+    HANDLE hProc = (HANDLE)param;
+    if (WaitForSingleObject(hProc, 2000) == WAIT_TIMEOUT) {
+        TerminateProcess(hProc, 0);
+    }
+    CloseHandle(hProc);
+    return 0;
+}
+
 static void StopReceiver() {
-    if (!running) return;
-    TerminateProcess(child.hProcess, 0);
+    if (!running || !child.hProcess) return;
+    EnableWindow(GetDlgItem(hMain, CTL_STOP), FALSE);
+    SendCmd("quit");
+    if (hCmdPipe) { CloseHandle(hCmdPipe); hCmdPipe = nullptr; }
+    HANDLE hDup = nullptr;
+    if (DuplicateHandle(GetCurrentProcess(), child.hProcess, GetCurrentProcess(), &hDup,
+                        SYNCHRONIZE | PROCESS_TERMINATE, FALSE, 0)) {
+        HANDLE hThread = CreateThread(nullptr, 0, StopWaiterThread, hDup, 0, nullptr);
+        if (hThread) CloseHandle(hThread);
+        else { CloseHandle(hDup); TerminateProcess(child.hProcess, 0); }
+    } else {
+        TerminateProcess(child.hProcess, 0);
+    }
 }
 
 // ------------------------------------------------------------------ parsing of "@@" reports
@@ -1036,50 +1098,73 @@ static void HandleLine(const std::string &line) {
     }
     if (line == "@@DISCONNECTED") {
         gRecentNetMins.clear();
+        gLastLocalIp.clear();
         ResetStatus(WaitingText());
         UpdateOsd();
         return;
     }
     // "Local : <ip>" = the PC address the iPhone connected to: tells whether direct mode is really used
-    if (line.rfind("Local : ", 0) == 0 && gHotspotOn) {
+    if (line.rfind("Local : ", 0) == 0) {
         std::string ip = line.substr(8);
         while (!ip.empty() && (ip.back() == ' ' || ip.back() == '\r')) ip.pop_back();
-        if ((!gHotspotIp.empty() && ip == gHotspotIp) || IsHotspotAddress(ip)) {
-            SetText(CTL_ST_NET, L"Diretta ✓ iPhone collegato all'hotspot del PC");
-            AppendLog(L"[hotspot] collegamento diretto attivo: niente router in mezzo");
+        gLastLocalIp = ip;
+        if (gHotspotOn) {
+            if ((!gHotspotIp.empty() && ip == gHotspotIp) || IsHotspotAddress(ip)) {
+                SetText(CTL_ST_NET, L"Diretta ✓ iPhone collegato all'hotspot del PC");
+                AppendLog(L"[hotspot] collegamento diretto attivo: niente router in mezzo");
+            } else {
+                SetText(CTL_ST_NET, L"⚠ L'iPhone non passa dall'hotspot");
+                AppendLog(L"[hotspot] l'iPhone si è collegato a " + Widen(ip) + L" e non all'hotspot: "
+                          L"sull'iPhone scegli la rete Wi-Fi \"" + Widen(gHotspotSsid) + L"\"");
+            }
         } else {
-            SetText(CTL_ST_NET, L"⚠ L'iPhone non passa dall'hotspot");
-            AppendLog(L"[hotspot] l'iPhone si è collegato a " + Widen(ip) + L" e non all'hotspot: "
-                      L"sull'iPhone scegli la rete Wi-Fi \"" + Widen(gHotspotSsid) + L"\"");
+            UpdateNetwork(false);
         }
     }
     AppendLog(Widen(line));
 }
 
 // ------------------------------------------------------------------ firewall helper
-static void OpenFirewall() {
+static DWORD WINAPI FirewallThread(LPVOID) {
     std::wstring exe = exeDir + L"\\uxplay.exe";
-    // all profiles: Windows often marks home networks (and the PC's own hotspot) as "Public"
-    std::wstring args = L"/c netsh advfirewall firewall delete rule name=\"Infinite Mirror\" >nul 2>&1 & "
-                        L"netsh advfirewall firewall delete rule name=\"AirPlay PC\" >nul 2>&1 & "
-                        L"netsh advfirewall firewall add rule name=\"Infinite Mirror\" dir=in action=allow "
-                        L"program=\"" + exe + L"\" enable=yes profile=any";
+    std::wstring scriptPath = dataDir + L"\\firewall.netsh";
+    std::string script =
+        "advfirewall firewall delete rule name=\"Infinite Mirror\"\r\n"
+        "advfirewall firewall delete rule name=\"AirPlay PC\"\r\n"
+        "advfirewall firewall add rule name=\"Infinite Mirror\" dir=in action=allow program=\"" +
+        Narrow(exe) + "\" enable=yes profile=any\r\n";
+    if (FILE *f = _wfopen(scriptPath.c_str(), L"wb")) {
+        fwrite(script.data(), 1, script.size(), f);
+        fclose(f);
+    } else {
+        PostMessageW(hMain, WM_APP_LINE, 0, (LPARAM)new std::string("Firewall: impossibile preparare lo script."));
+        return 0;
+    }
+    std::wstring args = L"-f " + Quote(scriptPath);
     SHELLEXECUTEINFOW sei = { sizeof(sei) };
     sei.fMask = SEE_MASK_NOCLOSEPROCESS;
     sei.lpVerb = L"runas";
-    sei.lpFile = L"cmd.exe";
+    sei.lpFile = L"netsh.exe";
     sei.lpParameters = args.c_str();
     sei.nShow = SW_HIDE;
+    std::string msg;
     if (ShellExecuteExW(&sei) && sei.hProcess) {
         WaitForSingleObject(sei.hProcess, 15000);
         DWORD code = 1;
         GetExitCodeProcess(sei.hProcess, &code);
         CloseHandle(sei.hProcess);
-        AppendLog(code == 0 ? L"Firewall: regola \"Infinite Mirror\" aggiunta (tutte le reti). Su reti non tue attiva il PIN."
-                            : L"Firewall: impossibile aggiungere la regola (codice " + std::to_wstring(code) + L").");
+        msg = code == 0 ? "Firewall: regola \"Infinite Mirror\" aggiunta (tutte le reti). Su reti non tue attiva il PIN."
+                        : "Firewall: impossibile aggiungere la regola (codice " + std::to_string(code) + ").";
     } else {
-        AppendLog(L"Firewall: operazione annullata.");
+        msg = "Firewall: operazione annullata.";
     }
+    DeleteFileW(scriptPath.c_str());
+    PostMessageW(hMain, WM_APP_LINE, 0, (LPARAM)new std::string(msg));
+    return 0;
+}
+
+static void OpenFirewall() {
+    if (HANDLE h = CreateThread(nullptr, 0, FirewallThread, nullptr, 0, nullptr)) CloseHandle(h);
 }
 
 // ------------------------------------------------------------------ direct mode: the PC's own Wi-Fi hotspot
@@ -1194,7 +1279,7 @@ static void ToggleHotspot() {
     gHotspotBusy = true;
     EnableWindow(GetDlgItem(hMain, CTL_HOTSPOT), FALSE);
     SetText(CTL_HOTSPOT, gHotspotOn ? L"Spegnimento hotspot…" : L"Avvio hotspot…");
-    CreateThread(nullptr, 0, HotspotThread, (LPVOID)(gHotspotOn ? L"stop" : IsSwitch() ? L"start24" : L"start"), 0, nullptr);
+    if (HANDLE h = CreateThread(nullptr, 0, HotspotThread, (LPVOID)(gHotspotOn ? L"stop" : IsSwitch() ? L"start24" : L"start"), 0, nullptr)) CloseHandle(h);
 }
 
 static void HotspotResult(const std::string &out, bool silent) {
@@ -1426,6 +1511,7 @@ static LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
         if (hCmdPipe) { CloseHandle(hCmdPipe); hCmdPipe = nullptr; }
         child = {};
         running = false;
+        gLastLocalIp.clear();
         KillTimer(hMain, NET_TIMER);
         KillTimer(hMain, VIDEO_TIMER);
         ShowWindow(hOsd, SW_HIDE);
@@ -1543,7 +1629,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int show) {
     gKbHook = SetWindowsHookExW(WH_KEYBOARD_LL, KeyboardHook, hi, 0);
     if (!gKbHook) AppendLog(L"Attenzione: scorciatoie da tastiera non disponibili (errore " + std::to_wstring(GetLastError()) + L")");
     gHotspotBusy = true;  // read the current hotspot state in the background
-    CreateThread(nullptr, 0, HotspotThread, (LPVOID)L"status", 0, nullptr);
+    if (HANDLE h = CreateThread(nullptr, 0, HotspotThread, (LPVOID)L"status", 0, nullptr)) CloseHandle(h);
 
     MSG m;
     while (GetMessageW(&m, nullptr, 0, 0)) {
