@@ -24,7 +24,7 @@ echo "== build GUI"
 mkdir -p obj
 windres src/app.rc -O coff -o obj/app.res
 g++ -O2 -std=c++17 -municode -mwindows -static -static-libgcc -static-libstdc++ \
-    src/main.cpp obj/app.res -o obj/InfiniteMirror.exe -lcomctl32 -lshell32 -lole32 -luuid -lws2_32 -liphlpapi -lwlanapi -ldxgi -lcomdlg32 -lversion -lwintrust -lcrypt32
+    src/main.cpp obj/app.res -o obj/InfiniteMirror.exe -lcomctl32 -lshell32 -lole32 -loleaut32 -luuid -lws2_32 -liphlpapi -lwlanapi -ldxgi -lcomdlg32 -lversion -lwintrust -lcrypt32
 
 echo "== assemble $DIST"
 rm -rf "$DIST"

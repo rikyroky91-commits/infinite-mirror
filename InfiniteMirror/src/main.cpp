@@ -21,6 +21,7 @@
 #include <commctrl.h>
 #include <shellapi.h>
 #include <shlobj.h>
+#include <netfw.h>
 #include <share.h>
 #include <string>
 #include <vector>
@@ -1125,40 +1126,82 @@ static void HandleLine(const std::string &line) {
 }
 
 // ------------------------------------------------------------------ firewall helper
-static DWORD WINAPI FirewallThread(LPVOID) {
-    std::wstring exe = exeDir + L"\\uxplay.exe";
-    std::wstring scriptPath = dataDir + L"\\firewall.netsh";
-    std::string script =
-        "advfirewall firewall delete rule name=\"Infinite Mirror\"\r\n"
-        "advfirewall firewall delete rule name=\"AirPlay PC\"\r\n"
-        "advfirewall firewall add rule name=\"Infinite Mirror\" dir=in action=allow program=\"" +
-        Narrow(exe) + "\" enable=yes profile=any\r\n";
-    if (FILE *f = _wfopen(scriptPath.c_str(), L"wb")) {
-        fwrite(script.data(), 1, script.size(), f);
-        fclose(f);
-    } else {
-        PostMessageW(hMain, WM_APP_LINE, 0, (LPARAM)new std::string("Firewall: impossibile preparare lo script."));
-        return 0;
+// Adds the inbound rule for uxplay.exe through the Windows Firewall COM API. It runs in a second,
+// elevated copy of this program ("InfiniteMirror.exe --firewall", see wWinMain): no shell, no script
+// file, any character in the folder name, and the result is one clear HRESULT.
+// the firewall GUIDs (MinGW's libuuid does not carry them)
+static const CLSID kClsidFwPolicy2 = { 0xE2B3C97F, 0x6AE1, 0x41AC, { 0x81, 0x7A, 0xF6, 0xF9, 0x21, 0x66, 0xD7, 0xDD } };
+static const IID kIidFwPolicy2 = { 0x98325047, 0xC671, 0x4174, { 0x8D, 0x81, 0xDE, 0xFC, 0xD3, 0xF0, 0x31, 0x86 } };
+static const CLSID kClsidFwRule = { 0x2C5BC43E, 0x3369, 0x4C33, { 0xAB, 0x0C, 0xBE, 0x94, 0x69, 0x67, 0x7A, 0xF4 } };
+static const IID kIidFwRule = { 0xAF230D27, 0xBABA, 0x4E42, { 0xAC, 0xED, 0xF5, 0x24, 0xF2, 0x2C, 0xFC, 0xE2 } };
+
+static HRESULT AddFirewallRule(const std::wstring &program) {
+    HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    if (FAILED(hr)) return hr;
+    INetFwPolicy2 *policy = nullptr;
+    INetFwRules *rules = nullptr;
+    INetFwRule *rule = nullptr;
+    hr = CoCreateInstance(kClsidFwPolicy2, nullptr, CLSCTX_INPROC_SERVER, kIidFwPolicy2, (void **)&policy);
+    if (SUCCEEDED(hr)) hr = policy->get_Rules(&rules);
+    if (SUCCEEDED(hr)) {
+        // earlier rules of this app, also under its old name ("AirPlay PC"); Remove deletes one per call
+        for (const wchar_t *name : { L"Infinite Mirror", L"AirPlay PC" }) {
+            BSTR b = SysAllocString(name);
+            for (int i = 0; i < 32; i++) {
+                INetFwRule *old = nullptr;
+                if (FAILED(rules->Item(b, &old)) || !old) break;  // none left
+                old->Release();
+                if (FAILED(rules->Remove(b))) break;
+            }
+            SysFreeString(b);
+        }
+        hr = CoCreateInstance(kClsidFwRule, nullptr, CLSCTX_INPROC_SERVER, kIidFwRule, (void **)&rule);
     }
-    std::wstring args = L"-f " + Quote(scriptPath);
+    if (SUCCEEDED(hr)) {
+        BSTR name = SysAllocString(L"Infinite Mirror");
+        BSTR app = SysAllocString(program.c_str());
+        rule->put_Name(name);
+        rule->put_ApplicationName(app);
+        rule->put_Direction(NET_FW_RULE_DIR_IN);
+        rule->put_Action(NET_FW_ACTION_ALLOW);
+        // all profiles: Windows often marks home networks (and the PC's own hotspot) as "Public"
+        rule->put_Profiles(NET_FW_PROFILE2_ALL);
+        rule->put_Enabled(VARIANT_TRUE);
+        hr = rules->Add(rule);
+        SysFreeString(name);
+        SysFreeString(app);
+    }
+    if (rule) rule->Release();
+    if (rules) rules->Release();
+    if (policy) policy->Release();
+    CoUninitialize();
+    return hr;
+}
+
+static DWORD WINAPI FirewallThread(LPVOID) {
+    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);  // recommended for ShellExecuteEx
+    wchar_t self[MAX_PATH];
+    GetModuleFileNameW(nullptr, self, MAX_PATH);
     SHELLEXECUTEINFOW sei = { sizeof(sei) };
-    sei.fMask = SEE_MASK_NOCLOSEPROCESS;
+    sei.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC;
+    sei.hwnd = hMain;
     sei.lpVerb = L"runas";
-    sei.lpFile = L"netsh.exe";
-    sei.lpParameters = args.c_str();
+    sei.lpFile = self;
+    sei.lpParameters = L"--firewall";
     sei.nShow = SW_HIDE;
     std::string msg;
     if (ShellExecuteExW(&sei) && sei.hProcess) {
-        WaitForSingleObject(sei.hProcess, 15000);
         DWORD code = 1;
-        GetExitCodeProcess(sei.hProcess, &code);
+        if (WaitForSingleObject(sei.hProcess, 15000) == WAIT_OBJECT_0) GetExitCodeProcess(sei.hProcess, &code);
         CloseHandle(sei.hProcess);
+        char hex[16];
+        snprintf(hex, sizeof hex, "0x%08lX", (unsigned long)code);
         msg = code == 0 ? "Firewall: regola \"Infinite Mirror\" aggiunta (tutte le reti). Su reti non tue attiva il PIN."
-                        : "Firewall: impossibile aggiungere la regola (codice " + std::to_string(code) + ").";
+                        : std::string("Firewall: impossibile aggiungere la regola (codice ") + hex + ").";
     } else {
         msg = "Firewall: operazione annullata.";
     }
-    DeleteFileW(scriptPath.c_str());
+    CoUninitialize();
     PostMessageW(hMain, WM_APP_LINE, 0, (LPARAM)new std::string(msg));
     return 0;
 }
@@ -1526,7 +1569,16 @@ static LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
         gRestartPending = false;
         ReadUi();
         SaveSettings();
-        StopReceiver();
+        if (running && child.hProcess) {
+            // let uxplay quit on its own (mDNS goodbye: the iPhone stops listing this PC at once) before
+            // the job object kills it with this app: up to 2 s, with the window already hidden
+            HANDLE proc = child.hProcess;
+            StopReceiver();
+            ShowWindow(hw, SW_HIDE);
+            ShowWindow(hOsd, SW_HIDE);
+            if (gKbHook) { UnhookWindowsHookEx(gKbHook); gKbHook = nullptr; }  // don't delay keys while waiting
+            WaitForSingleObject(proc, 2000);
+        }
         DestroyWindow(hw);
         return 0;
     case WM_DESTROY:
@@ -1539,6 +1591,20 @@ static LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
 // ------------------------------------------------------------------ entry
 int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int show) {
     hInst = hi;
+
+    // elevated helper started by the Firewall button: add the rule for uxplay.exe next to this program and exit
+    int argc = 0;
+    LPWSTR *argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    bool firewallHelper = argv && argc == 2 && wcscmp(argv[1], L"--firewall") == 0;
+    if (argv) LocalFree(argv);
+    if (firewallHelper) {
+        wchar_t self[MAX_PATH];
+        DWORD n = GetModuleFileNameW(nullptr, self, MAX_PATH);
+        std::wstring dir(self, n);
+        dir = dir.substr(0, dir.find_last_of(L"\\/"));
+        HRESULT hr = AddFirewallRule(dir + L"\\uxplay.exe");
+        return SUCCEEDED(hr) ? 0 : (int)hr;
+    }
 
     // one instance only: a second launch brings the existing window to the front
     HANDLE single = CreateMutexW(nullptr, TRUE, L"InfiniteMirror-single-instance");

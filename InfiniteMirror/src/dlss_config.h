@@ -46,15 +46,16 @@ static GpuInfo DetectGpu() {
             if (p != std::wstring::npos) {
                 const wchar_t *rest = g.name.c_str() + p + 4;
                 int n = _wtoi(rest);
-                if (n >= 2000 && n < 10000) {
-                    if (g.name.find(L" Ada") != std::wstring::npos) g.rtx = 40;
-                    else g.rtx = (n / 1000) * 10;
+                // workstation names first: "Quadro RTX 4000" (Turing) would otherwise read as an RTX 40
+                if (g.name.find(L"Quadro RTX") != std::wstring::npos) {
+                    g.rtx = 20;                                     // Quadro RTX 3000-8000: Turing
                 } else if (wcsncmp(rest, L"PRO ", 4) == 0) {
-                    g.rtx = 50;
+                    g.rtx = 50;                                     // RTX PRO 4000-6000 Blackwell
                 } else if (rest[0] == L'A' && iswdigit(rest[1])) {
-                    g.rtx = 30;
-                } else if (g.name.find(L"Quadro RTX") != std::wstring::npos) {
-                    g.rtx = 20;
+                    g.rtx = 30;                                     // RTX A2000-A6000: Ampere
+                } else if (n >= 2000 && n < 10000) {
+                    if (g.name.find(L" Ada") != std::wstring::npos) g.rtx = 40;  // RTX 2000-6000 Ada
+                    else g.rtx = (n / 1000) * 10;                   // GeForce RTX 2060 ... 5090
                 }
             }
         }

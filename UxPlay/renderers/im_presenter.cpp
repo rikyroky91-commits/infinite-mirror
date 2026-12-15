@@ -834,6 +834,9 @@ void Presenter::Render (GstD3D12Frame *frame) {
     if (frame && !EnsureSource(GST_VIDEO_INFO_WIDTH(&frame->info), GST_VIDEO_INFO_HEIGHT(&frame->info),
                                frame->data[0]->GetDesc().Format)) return;
 
+    /* no back buffer (the swap chain could not be rebuilt, e.g. device removed): nothing to draw on.
+     * Checked before the command list is reset, so the list is never left open. */
+    if (!back[swap->GetCurrentBackBufferIndex()]) return;
     if (waitable) WaitForSingleObjectEx(waitable, 100, TRUE);
     int a = allocator_index;
     if (fence->GetCompletedValue() < allocator_fence[a]) {
@@ -921,7 +924,6 @@ void Presenter::Render (GstD3D12Frame *frame) {
 
     UINT index = swap->GetCurrentBackBufferIndex();
     ID3D12Resource *target = back[index].Get();
-    if (!target) return;
     barrier(list.Get(), target, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET);
     D3D12_CPU_DESCRIPTOR_HANDLE rtv = rtv_heap->GetCPUDescriptorHandleForHeapStart();
     rtv.ptr += (SIZE_T) index * rtv_size;
