@@ -463,7 +463,7 @@ index 648ee01..e39b6b9 100644
          }
  
 diff --git a/renderers/CMakeLists.txt b/renderers/CMakeLists.txt
-index 01a4eed..87dee75 100644
+index 01a4eed..b338813 100644
 --- a/renderers/CMakeLists.txt
 +++ b/renderers/CMakeLists.txt
 @@ -49,10 +49,43 @@ add_library( renderers
@@ -492,7 +492,7 @@ index 01a4eed..87dee75 100644
 +  pkg_check_modules( GSTD3D12 gstreamer-d3d12-1.0>=1.26 )
 +  if ( GSTD3D12_FOUND )
 +    target_sources( renderers PRIVATE im_sink.cpp im_present.cpp im_window.cpp im_d3d12.cpp im_fsr1.cpp im_framegen.cpp im_motion.cpp
-+                    im_rtxvsr.cpp im_hdr.cpp im_dlssnr.cpp im_nrtest.cpp )
++                    im_rtxvsr.cpp im_sharpen.cpp im_hdr.cpp im_dlssnr.cpp im_nrtest.cpp )
 +    # AMD FSR 1 (MIT): the shader sources are compiled at run time, so embed them as strings
 +    set( IM_FSR1_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../third_party/fsr1 )
 +    set_property( DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${IM_FSR1_DIR}/ffx_a.h ${IM_FSR1_DIR}/ffx_fsr1.h )
@@ -4025,10 +4025,10 @@ index 0000000..41a5b32
 +#endif
 diff --git b/renderers/im_fsr1.cpp b/renderers/im_fsr1.cpp
 new file mode 100644
-index 0000000..5bf75f6
+index 0000000..c219cfd
 --- /dev/null
 +++ b/renderers/im_fsr1.cpp
-@@ -0,0 +1,80 @@
+@@ -0,0 +1,81 @@
 +/*
 + * Infinite Mirror - AMD FSR 1 upscaling (see im_fsr1.h).
 + *
@@ -4102,19 +4102,20 @@ index 0000000..5bf75f6
 +    draw(list, easu.Get(), picture, con, 0, 0, dst_w, dst_h);
 +}
 +
-+void Fsr1::Sharpen (ID3D12GraphicsCommandList *list, D3D12_GPU_DESCRIPTOR_HANDLE upscaled, int x, int y, int w, int h) {
++void Fsr1::Sharpen (ID3D12GraphicsCommandList *list, D3D12_GPU_DESCRIPTOR_HANDLE upscaled, int x, int y, int w, int h,
++                    float amount) {
 +    AU1 con[16] = {};
-+    FsrRcasCon(con, 0.25f);   /* sharpness in stops: 0 = strongest */
++    FsrRcasCon(con, fmaxf(1.25f - amount, 0.0f));   /* sharpness in stops: 0 = strongest */
 +    con[4] = (AU1) x;
 +    con[5] = (AU1) y;
 +    draw(list, rcas.Get(), upscaled, con, x, y, w, h);
 +}
 diff --git b/renderers/im_fsr1.h b/renderers/im_fsr1.h
 new file mode 100644
-index 0000000..40508ef
+index 0000000..8108852
 --- /dev/null
 +++ b/renderers/im_fsr1.h
-@@ -0,0 +1,31 @@
+@@ -0,0 +1,32 @@
 +/*
 + * Infinite Mirror - AMD FSR 1 (FidelityFX Super Resolution 1.0, MIT): EASU upscales with edge-adaptive filtering,
 + * RCAS sharpens. It works on single frames, so it suits video (FSR 2/3 upscaling needs a game's motion vectors).
@@ -4139,7 +4140,8 @@ index 0000000..40508ef
 +     * Upscale fills a render target of dst_w x dst_h; Sharpen writes it at x, y of the current target. */
 +    void Upscale (ID3D12GraphicsCommandList *list, D3D12_GPU_DESCRIPTOR_HANDLE picture, int src_w, int src_h,
 +                  int dst_w, int dst_h);
-+    void Sharpen (ID3D12GraphicsCommandList *list, D3D12_GPU_DESCRIPTOR_HANDLE upscaled, int x, int y, int w, int h);
++    void Sharpen (ID3D12GraphicsCommandList *list, D3D12_GPU_DESCRIPTOR_HANDLE upscaled, int x, int y, int w, int h,
++                  float amount);           /* 1 = normal */
 +
 +private:
 +    ComPtr<ID3D12PipelineState> easu, rcas;
@@ -5859,10 +5861,10 @@ index 0000000..78da719
 +}
 diff --git b/renderers/im_present.cpp b/renderers/im_present.cpp
 new file mode 100644
-index 0000000..973ac58
+index 0000000..6de0109
 --- /dev/null
 +++ b/renderers/im_present.cpp
-@@ -0,0 +1,737 @@
+@@ -0,0 +1,754 @@
 +/*
 + * Infinite Mirror - Direct3D 12 video presenter (see im_present.h).
 + *
@@ -5973,8 +5975,13 @@ index 0000000..973ac58
 +        return false;
 +    }
 +    upscaled.Reset();
-+    if (want.upscaling && !fsr1.Create(dev, pipeline_desc)) im_report("@@UPSCALE unavailable shader");
++    if (want.upscaling) CreateUpscaling();
 +    return true;
++}
++
++void Presenter::CreateUpscaling () {
++    if (!fsr1.Create(dev, pipeline_desc)) im_report("@@UPSCALE unavailable shader");
++    if (!sharpener.Create(dev, pipeline_desc)) GST_WARNING("no sharpening after RTX");
 +}
 +
 +bool Presenter::Init (GstD3D12Device *device, int video_w, int video_h, const Options &o) {
@@ -6370,12 +6377,16 @@ index 0000000..973ac58
 +    list->OMSetRenderTargets(1, &rtv, FALSE, NULL);
 +    list->ClearRenderTargetView(rtv, black, 0, NULL);
 +    list->RSSetScissorRects(1, &all);
-+    if (upscaler == UP_FSR1) {
-+        /* the sharpening reads the upscaled picture pixel for pixel: place it on whole pixels */
-+        fsr1.Sharpen(list.Get(), Srv(SRV_UPSCALED), (int) floorf((float) (bb_w - uw) / 2.0f),
-+                     (int) floorf((float) (bb_h - uh) / 2.0f), uw, uh);
++    if (upscaler == UP_FSR1) picture = Srv(SRV_UPSCALED);
++    /* an upscaled picture has the size it is shown at: place it on whole pixels, or it would be drawn blurred */
++    const int px = (int) floorf((float) (bb_w - uw) / 2.0f), py = (int) floorf((float) (bb_h - uh) / 2.0f);
++    if (upscaler == UP_FSR1 && want.sharpness > 0) {
++        fsr1.Sharpen(list.Get(), picture, px, py, uw, uh, want.sharpness);
++    } else if (upscaler == UP_RTX && want.sharpness > 0 && sharpener.Ready()) {
++        sharpener.Draw(list.Get(), picture, px, py, uw, uh, (float) uh / (float) src_h, want.sharpness, hdr_on);
 +    } else {
 +        D3D12_VIEWPORT vp = { dx, dy, dw, dh, 0.0f, 1.0f };
++        if (upscaler) vp = { (float) px, (float) py, (float) uw, (float) uh, 0.0f, 1.0f };
 +        list->RSSetViewports(1, &vp);
 +        list->SetPipelineState(pso.Get());
 +        list->SetGraphicsRootDescriptorTable(0, picture);
@@ -6450,7 +6461,7 @@ index 0000000..973ac58
 +        if (on == want.upscaling || closed) return;
 +        want.upscaling = on;
 +        up_reported = -1;  /* the next picture reports whether it is upscaled */
-+        if (on && !fsr1.Ready() && !fsr1.Create(dev, pipeline_desc)) im_report("@@UPSCALE unavailable shader");
++        if (on) CreateUpscaling();
 +        if (!on) im_report("@@UPSCALE disabled");
 +    }
 +    window.Redraw();
@@ -6487,6 +6498,14 @@ index 0000000..973ac58
 +        screen_check = 0;
 +        hdr_reported = -1;
 +        if (!on) im_report("@@HDR off");
++    }
++    window.Redraw();
++}
++
++void Presenter::SetSharpness (float v) {
++    {
++        std::lock_guard<std::mutex> guard(render_lock);
++        want.sharpness = v;
 +    }
 +    window.Redraw();
 +}
@@ -6602,10 +6621,10 @@ index 0000000..973ac58
 +}
 diff --git b/renderers/im_present.h b/renderers/im_present.h
 new file mode 100644
-index 0000000..4e34e30
+index 0000000..3e2ccf8
 --- /dev/null
 +++ b/renderers/im_present.h
-@@ -0,0 +1,163 @@
+@@ -0,0 +1,168 @@
 +/*
 + * Infinite Mirror - Direct3D 12 video presenter: draws every decoded frame into the video window.
 + *
@@ -6636,6 +6655,7 @@ index 0000000..4e34e30
 +#include "im_fsr1.h"
 +#include "im_hdr.h"
 +#include "im_rtxvsr.h"
++#include "im_sharpen.h"
 +#include "im_window.h"
 +
 +class Presenter : private VideoWindow::Owner {
@@ -6646,6 +6666,7 @@ index 0000000..4e34e30
 +        bool hdr = false;                      /* SDR to HDR, while the screen has HDR switched on */
 +        bool show_at_once = false;             /* lowest latency: tearing allowed, no wait for the screen */
 +        float neural_intensity = 1.0f;
++        float sharpness = 1.0f;                /* of the upscaled picture: 0 = none */
 +    };
 +
 +    explicit Presenter (GstElement *sink) : sink(sink) {}
@@ -6658,11 +6679,12 @@ index 0000000..4e34e30
 +    void Frame (GstD3D12Frame *frame);
 +    void SetView (bool keep, float sx, float sy, bool redraw);
 +    void SetFullscreen (bool on) { window.SetFullscreen(on); }
-+    /* switched while the video plays (F3, F4, F6, F7 in Infinite Mirror) */
++    /* switched while the video plays (F3, F4, F6, F7, F8 in Infinite Mirror) */
 +    void SetUpscaling (bool on);
 +    void SetRtx (bool on);
 +    void SetFrameGeneration (bool on);
 +    void SetHdr (bool on);
++    void SetSharpness (float v);
 +    void SetNeuralRendering (bool on);
 +    void SetNeuralIntensity (float v);
 +    bool Closed () const { return closed; }
@@ -6711,6 +6733,7 @@ index 0000000..4e34e30
 +    int bb_w = 0, bb_h = 0;
 +
 +    Fsr1 fsr1;
++    Sharpener sharpener;                       /* after RTX; FSR 1 has its own */
 +    ComPtr<ID3D12Resource> upscaled;           /* as big as the picture is shown */
 +    int up_w = 0, up_h = 0;
 +    RtxUpscaler rtx;
@@ -6751,6 +6774,7 @@ index 0000000..4e34e30
 +    void FollowScreen ();
 +    DXGI_FORMAT BackFormat () const { return hdr_on ? DXGI_FORMAT_R10G10B10A2_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM; }
 +    bool CreateDrawing ();
++    void CreateUpscaling ();
 +    bool EnsureSource (int w, int h, DXGI_FORMAT format);
 +    bool EnsureUpscaled (int w, int h);
 +    Upscaler ChooseUpscaler (int w, int h);
@@ -7063,12 +7087,106 @@ index 0000000..0d8a2e2
 +};
 +
 +#endif
+diff --git b/renderers/im_sharpen.cpp b/renderers/im_sharpen.cpp
+new file mode 100644
+index 0000000..3b7cb95
+--- /dev/null
++++ b/renderers/im_sharpen.cpp
+@@ -0,0 +1,49 @@
++/*
++ * Infinite Mirror - sharpening after the enlargement (see im_sharpen.h).
++ *
++ * This program is free software; you can redistribute it and/or modify it under the terms of the
++ * GNU General Public License as published by the Free Software Foundation; either version 3 of the
++ * License, or (at your option) any later version.
++ */
++
++#include "im_sharpen.h"
++
++#include <algorithm>
++
++static const char kShader[] =
++    "Texture2D<float4> t0 : register(t0); SamplerState s0 : register(s0);\n"
++    "cbuffer C : register(b0) { int2 origin; float2 texel; float radius; float amount; float noise; float beyond; };\n"
++    "float luma(float3 c) { return dot(c, float3(0.2126, 0.7152, 0.0722)); }\n"
++    "float4 ps(float4 pos : SV_Position) : SV_Target {\n"
++    "  float2 at = pos.xy - origin; float3 c = t0.Load(int3(at, 0)).rgb;\n"
++    "  float y = luma(c), sum = y, weight = 1, lo = y, hi = y;\n"
++    "  for (int j = -1; j <= 1; j++) for (int i = -1; i <= 1; i++) {\n"
++    "    if (!i && !j) continue;\n"
++    "    float v = luma(t0.SampleLevel(s0, (at + float2(i, j) * 1.5 * radius) * texel, 0).rgb), w = i && j ? 0.105 : 0.325;\n"
++    "    sum += v * w; weight += w; lo = min(lo, v); hi = max(hi, v); }\n"
++    "  float span = hi - lo, real = saturate((span - noise) / (2 * noise));\n"
++    /* the same step on the three colours: the hue stays, and the coarser colour of the video is not sharpened */
++    "  float to = clamp(y + amount * real * (y - sum / weight), lo - beyond * span, hi + beyond * span);\n"
++    "  return float4(saturate(c + to - y), 1); }\n";
++
++bool Sharpener::Create (ID3D12Device *dev, const D3D12_GRAPHICS_PIPELINE_STATE_DESC &base) {
++    ComPtr<ID3DBlob> ps = im_shader(kShader, sizeof(kShader) - 1, "ps", "ps_5_0");
++    if (!ps) return false;
++    D3D12_GRAPHICS_PIPELINE_STATE_DESC pd = base;
++    pd.PS = { ps->GetBufferPointer(), ps->GetBufferSize() };
++    return SUCCEEDED(dev->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(pso.ReleaseAndGetAddressOf())));
++}
++
++void Sharpener::Draw (ID3D12GraphicsCommandList *list, D3D12_GPU_DESCRIPTOR_HANDLE picture, int x, int y, int w, int h,
++                      float enlarged, float amount, bool hdr) {
++    /* 0.6: 1080p to 4K, a fifth more fine detail than RTX alone, and as close to a true 4K picture */
++    struct { INT origin[2]; float texel[2], radius, amount, noise, beyond; } c =
++        { { x, y }, { 1.0f / (float) w, 1.0f / (float) h }, std::clamp(0.8f * enlarged, 0.8f, 2.4f), 0.6f * amount, (hdr ? 3.0f : 6.0f) / 255,
++          hdr ? 0.01f : 0.1f };                                /* near the top of the PQ curve a tenth more is twice the light */
++    D3D12_VIEWPORT vp = { (float) x, (float) y, (float) w, (float) h, 0.0f, 1.0f };
++    list->RSSetViewports(1, &vp);
++    list->SetPipelineState(pso.Get());
++    list->SetGraphicsRootDescriptorTable(0, picture);
++    list->SetGraphicsRoot32BitConstants(1, sizeof(c) / 4, &c, 0);
++    list->DrawInstanced(3, 1, 0, 0);
++}
+diff --git b/renderers/im_sharpen.h b/renderers/im_sharpen.h
+new file mode 100644
+index 0000000..3225262
+--- /dev/null
++++ b/renderers/im_sharpen.h
+@@ -0,0 +1,33 @@
++/*
++ * Infinite Mirror - gives an enlarged picture back some of the fine detail that enlarging leaves soft.
++ *
++ * RTX Video Super Resolution cleans and enlarges, but stays careful with fine detail. What differs from its
++ * surroundings is made stronger here, about as wide as a pixel of the original; flat areas, where only the traces of
++ * the compression are, are left alone, and edges may hardly go beyond the brightness around them (no halos).
++ *
++ * This program is free software; you can redistribute it and/or modify it under the terms of the
++ * GNU General Public License as published by the Free Software Foundation; either version 3 of the
++ * License, or (at your option) any later version.
++ */
++
++#ifndef IM_SHARPEN_H
++#define IM_SHARPEN_H
++
++#include "im_d3d12.h"
++
++class Sharpener {
++public:
++    /* base: a full-screen triangle pipeline with one SRV table and 16 constants; only the pixel shader changes */
++    bool Create (ID3D12Device *dev, const D3D12_GRAPHICS_PIPELINE_STATE_DESC &base);
++    bool Ready () const { return pso != nullptr; }
++
++    /* Draws the w x h picture pixel for pixel at x, y of the current render target, with the caller's root signature and
++     * heaps. enlarged: by how much it was; amount: 0 = as it is, 1 = normal; hdr: the picture is on the PQ curve. */
++    void Draw (ID3D12GraphicsCommandList *list, D3D12_GPU_DESCRIPTOR_HANDLE picture, int x, int y, int w, int h,
++               float enlarged, float amount, bool hdr);
++
++private:
++    ComPtr<ID3D12PipelineState> pso;
++};
++
++#endif
 diff --git b/renderers/im_sink.cpp b/renderers/im_sink.cpp
 new file mode 100644
-index 0000000..031eb5b
+index 0000000..9a70469
 --- /dev/null
 +++ b/renderers/im_sink.cpp
-@@ -0,0 +1,298 @@
+@@ -0,0 +1,306 @@
 +/*
 + * Infinite Mirror - GStreamer element "imd3d12sink": Direct3D 12 frames from the pipeline to the presenter.
 + *
@@ -7097,7 +7215,7 @@ index 0000000..031eb5b
 +    std::thread *warm_up;
 +    GMutex lock;
 +    gboolean fullscreen, keep_aspect, redraw, frame_generation, upscaling, rtx, hdr, neural_rendering;
-+    gfloat scale_x, scale_y, neural_intensity;
++    gfloat scale_x, scale_y, neural_intensity, sharpness;
 +} ImSink;
 +
 +typedef struct _ImSinkClass {
@@ -7105,7 +7223,7 @@ index 0000000..031eb5b
 +} ImSinkClass;
 +
 +enum { PROP_0, PROP_FULLSCREEN, PROP_FORCE_ASPECT_RATIO, PROP_SCALE_X, PROP_SCALE_Y, PROP_REDRAW, PROP_FRAME_GENERATION,
-+       PROP_UPSCALING, PROP_RTX, PROP_HDR, PROP_NEURAL_RENDERING, PROP_NEURAL_INTENSITY };
++       PROP_UPSCALING, PROP_RTX, PROP_HDR, PROP_SHARPNESS, PROP_NEURAL_RENDERING, PROP_NEURAL_INTENSITY };
 +
 +G_DEFINE_TYPE (ImSink, im_sink, GST_TYPE_VIDEO_SINK)
 +#define IM_SINK(o) ((ImSink *) (o))
@@ -7143,6 +7261,10 @@ index 0000000..031eb5b
 +        self->hdr = g_value_get_boolean(value);
 +        if (self->presenter) self->presenter->SetHdr(self->hdr);
 +        break;
++    case PROP_SHARPNESS:
++        self->sharpness = g_value_get_float(value);
++        if (self->presenter) self->presenter->SetSharpness(self->sharpness);
++        break;
 +    case PROP_NEURAL_RENDERING:
 +        self->neural_rendering = g_value_get_boolean(value);
 +        if (self->presenter) self->presenter->SetNeuralRendering(self->neural_rendering);
@@ -7174,6 +7296,7 @@ index 0000000..031eb5b
 +    case PROP_UPSCALING: g_value_set_boolean(value, self->upscaling); break;
 +    case PROP_RTX: g_value_set_boolean(value, self->rtx); break;
 +    case PROP_HDR: g_value_set_boolean(value, self->hdr); break;
++    case PROP_SHARPNESS: g_value_set_float(value, self->sharpness); break;
 +    case PROP_NEURAL_RENDERING: g_value_set_boolean(value, self->neural_rendering); break;
 +    case PROP_NEURAL_INTENSITY: g_value_set_float(value, self->neural_intensity); break;
 +    default: G_OBJECT_WARN_INVALID_PROPERTY_ID(object, id, pspec);
@@ -7206,6 +7329,7 @@ index 0000000..031eb5b
 +    o.upscaling = self->upscaling;
 +    o.rtx = self->rtx;
 +    o.hdr = self->hdr;
++    o.sharpness = self->sharpness;
 +    o.neural_rendering = self->neural_rendering;
 +    o.neural_intensity = self->neural_intensity;
 +    o.fullscreen = self->fullscreen;
@@ -7321,6 +7445,8 @@ index 0000000..031eb5b
 +    g_object_class_install_property(object_class, PROP_HDR,
 +        g_param_spec_boolean("sdr-to-hdr", "SDR to HDR",
 +                             "Convert the picture to HDR10 while the screen has HDR switched on", FALSE, rw));
++    g_object_class_install_property(object_class, PROP_SHARPNESS,
++        g_param_spec_float("sharpness", "Sharpness", "Sharpening of the upscaled picture: 0 = none, 1 = normal", 0, 3, 1, rw));
 +    g_object_class_install_property(object_class, PROP_NEURAL_RENDERING,
 +        g_param_spec_boolean("neural-rendering", "Neural rendering",
 +                             "NVIDIA DLSS 5 Neural Rendering with the runtime named by IM_DLSSNR_RUNTIME", FALSE, rw));
@@ -7351,7 +7477,7 @@ index 0000000..031eb5b
 +    self->upscaling = FALSE;
 +    self->neural_rendering = self->hdr = FALSE;
 +    self->rtx = TRUE;
-+    self->scale_x = self->scale_y = self->neural_intensity = 1.0f;
++    self->scale_x = self->scale_y = self->neural_intensity = self->sharpness = 1.0f;
 +    gst_video_info_init(&self->info);
 +}
 +

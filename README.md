@@ -41,6 +41,7 @@ Con un clic il PC crea la propria rete Wi-Fi (Hotspot mobile di Windows, a 5 GHz
 Infinite Mirror mostra il video in una **finestra DirectX 12 propria**, uguale per tutte le sorgenti. Gli effetti si accendono anche mentre guardi:
 
 - **F3, upscaling**: quando la finestra è più grande del video. Con una NVIDIA RTX usa **RTX Video Super Resolution**, l'IA del driver, che pulisce anche i difetti di compressione; altrimenti **AMD FSR 1**, che va su qualsiasi scheda.
+- **F8, nitidezza** dell'immagine ingrandita: spenta, leggera, media o forte. A *media*, da 1080p a 4K, c'è circa un quarto di dettaglio fine in più rispetto a RTX da solo, con la stessa fedeltà all'originale; *forte* è più incisa ma meno fedele.
 - **F4, frame generation (x2)**: un fotogramma in più tra ogni coppia, calcolato con il **motore di ricerca del movimento della scheda video** (flusso ottico, Direct3D 12). Dove manca si usa AMD FSR 3. Si attiva da sola quando lo schermo va almeno a 1,7 volte gli FPS del video: 30 → 60 su uno schermo a 60 Hz, 60 → 120 su uno a 120 Hz.
 - **F7, da SDR a HDR**: per chi ha uno schermo HDR con l'HDR acceso in Windows. Con una NVIDIA RTX usa **RTX Video HDR**, l'IA del driver; altrimenti un convertitore di Infinite Mirror, che lascia l'immagine alla luminosità normale e fa splendere solo ciò che brilla (lampade, cielo, riflessi). Se l'HDR di Windows è spento il video resta com'è, e la conversione parte da sola quando lo accendi.
 - **F6, DLSS 5 Neural Rendering** (sperimentale): ognuno porta il proprio `nvngx_dlssnr.dll`, perché Infinite Mirror non include file NVIDIA. Il pulsante **DLSS 5…** mostra versione e firma, chiede conferma se il file non è firmato da NVIDIA e lo **prova** in un processo separato, dicendo quanti millisecondi impiega. Se è troppo lento per gli FPS del video lavora a una risoluzione più bassa.
@@ -84,7 +85,7 @@ Un video 1080p60 a 190 Mbit/s con RTX a 4K e frame generation insieme va a 59 �
 ### 🖥️ Comodità
 - **F11** / doppio clic / Alt+Invio: schermo intero. **Esc**: esci.
 - **F2**: adattamento *Adatta* (bande nere), *Riempi* (taglia i bordi) o *Stira*.
-- **F3** / **F4** / **F6** / **F7**: upscaling, frame generation, DLSS 5, HDR sì o no, mentre guardi. **F5**: mouse e tastiera al telefono o al PC.
+- **F3** / **F4** / **F6** / **F7**: upscaling, frame generation, DLSS 5, HDR sì o no, mentre guardi. **F8**: nitidezza. **F5**: mouse e tastiera al telefono o al PC.
 - Lo schermo del PC non si spegne mentre guardi.
 - Risoluzione, FPS, codec e latenza (Ultra, Sincronizzata, Fluida con buffer regolabile) configurabili, con impostazioni salvate.
 - PIN opzionale, regola del firewall con un clic, una sola istanza alla volta.
@@ -153,7 +154,7 @@ UxPlay/                     nucleo: UxPlay 1.74 (AirPlay) con le modifiche di In
   renderers/nx_source.c       Nintendo Switch (nx_usb.c: cavo USB)
   renderers/android_source.c  Android (adb_client.c, scrcpy_proto.c)
   renderers/im_sink.cpp       finestra video: im_window (finestra e input), im_present (disegno),
-                              im_rtxvsr / im_fsr1 (upscaling), im_hdr (da SDR a HDR), im_motion / im_framegen (frame generation),
+                              im_rtxvsr / im_fsr1 / im_sharpen (upscaling), im_hdr (da SDR a HDR), im_motion / im_framegen (frame generation),
                               im_dlssnr (DLSS 5)
   renderers/ble_hid.cpp       tastiera e mouse Bluetooth per l'iPhone
   dlss_bridge/                piccola DLL che chiama il file DLSS 5 dell'utente

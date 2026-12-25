@@ -108,8 +108,13 @@ bool Presenter::CreateDrawing () {
         return false;
     }
     upscaled.Reset();
-    if (want.upscaling && !fsr1.Create(dev, pipeline_desc)) im_report("@@UPSCALE unavailable shader");
+    if (want.upscaling) CreateUpscaling();
     return true;
+}
+
+void Presenter::CreateUpscaling () {
+    if (!fsr1.Create(dev, pipeline_desc)) im_report("@@UPSCALE unavailable shader");
+    if (!sharpener.Create(dev, pipeline_desc)) GST_WARNING("no sharpening after RTX");
 }
 
 bool Presenter::Init (GstD3D12Device *device, int video_w, int video_h, const Options &o) {
@@ -505,12 +510,16 @@ void Presenter::Render (GstD3D12Frame *frame) {
     list->OMSetRenderTargets(1, &rtv, FALSE, NULL);
     list->ClearRenderTargetView(rtv, black, 0, NULL);
     list->RSSetScissorRects(1, &all);
-    if (upscaler == UP_FSR1) {
-        /* the sharpening reads the upscaled picture pixel for pixel: place it on whole pixels */
-        fsr1.Sharpen(list.Get(), Srv(SRV_UPSCALED), (int) floorf((float) (bb_w - uw) / 2.0f),
-                     (int) floorf((float) (bb_h - uh) / 2.0f), uw, uh);
+    if (upscaler == UP_FSR1) picture = Srv(SRV_UPSCALED);
+    /* an upscaled picture has the size it is shown at: place it on whole pixels, or it would be drawn blurred */
+    const int px = (int) floorf((float) (bb_w - uw) / 2.0f), py = (int) floorf((float) (bb_h - uh) / 2.0f);
+    if (upscaler == UP_FSR1 && want.sharpness > 0) {
+        fsr1.Sharpen(list.Get(), picture, px, py, uw, uh, want.sharpness);
+    } else if (upscaler == UP_RTX && want.sharpness > 0 && sharpener.Ready()) {
+        sharpener.Draw(list.Get(), picture, px, py, uw, uh, (float) uh / (float) src_h, want.sharpness, hdr_on);
     } else {
         D3D12_VIEWPORT vp = { dx, dy, dw, dh, 0.0f, 1.0f };
+        if (upscaler) vp = { (float) px, (float) py, (float) uw, (float) uh, 0.0f, 1.0f };
         list->RSSetViewports(1, &vp);
         list->SetPipelineState(pso.Get());
         list->SetGraphicsRootDescriptorTable(0, picture);
@@ -585,7 +594,7 @@ void Presenter::SetUpscaling (bool on) {
         if (on == want.upscaling || closed) return;
         want.upscaling = on;
         up_reported = -1;  /* the next picture reports whether it is upscaled */
-        if (on && !fsr1.Ready() && !fsr1.Create(dev, pipeline_desc)) im_report("@@UPSCALE unavailable shader");
+        if (on) CreateUpscaling();
         if (!on) im_report("@@UPSCALE disabled");
     }
     window.Redraw();
@@ -622,6 +631,14 @@ void Presenter::SetHdr (bool on) {
         screen_check = 0;
         hdr_reported = -1;
         if (!on) im_report("@@HDR off");
+    }
+    window.Redraw();
+}
+
+void Presenter::SetSharpness (float v) {
+    {
+        std::lock_guard<std::mutex> guard(render_lock);
+        want.sharpness = v;
     }
     window.Redraw();
 }

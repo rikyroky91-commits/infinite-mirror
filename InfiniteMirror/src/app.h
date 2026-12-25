@@ -66,6 +66,7 @@ struct Settings {
     bool rtx = true;              // settings.ini only: false = always FSR 1
     bool framegen = false;        // frame generation (x2)
     bool toHdr = false;           // SDR to HDR: RTX Video HDR or our own converter, on a screen with HDR switched on
+    int sharpness = 2;            // of the upscaled picture: 0 = none, 1 light, 2 medium, 3 strong (F8)
     bool neural = false;          // DLSS 5 Neural Rendering, with the user's own file
     int neuralIntensity = 100;    // settings.ini only: per cent, 0-200
     std::wstring neuralTrusted;   // SHA-256 of the unofficial file the user agreed to run
@@ -164,6 +165,7 @@ struct Live {                                  // state of the running receiver,
     int fgOut = 0;                             // frames shown per second while generating (0 = not measured)
     int seconds = 0;                           // since the first picture
     int fgSlowSeconds = 0;                     // seconds in a row with generation on and real frames being dropped
+    ULONGLONG settling = 0;                    // an effect has just been switched: until then lost frames mean nothing
     bool neuralStarting = false;               // the DLSS 5 file is being loaded: if the receiver dies now, it was that
     std::string localIp;                       // PC address the iPhone connected to
 };
@@ -181,6 +183,7 @@ void SetOsdStats(const std::wstring &text);    // empty = none
 void RefreshOsd();
 void UpdateOsd();
 bool OsdWanted();
+extern const wchar_t *const kSharpness[4];      // what g.sharpness means to the core
 void CreateOsd();
 void InstallShortcuts();
 void RemoveShortcuts();

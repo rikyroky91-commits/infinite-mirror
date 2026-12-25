@@ -122,7 +122,7 @@ static void OnStats(const std::string &line) {
         SetText(CTL_ST_PC, ultra ? L"—" : L"— (solo in Ultra)");
     }
     // generating costs GPU time: on a slow GPU (integrated graphics, big window) real frames get dropped
-    if (live.fgActive && ultra && dropped >= 3 && !starting) {
+    if (live.fgActive && ultra && dropped >= 3 && !starting && GetTickCount64() > live.settling) {
         if (++live.fgSlowSeconds == 5)
             AppendLog(Format(L"[frame gen] la scheda video non tiene il passo: si perdono %u fotogrammi reali al secondo. "
                              L"Spegni DLSS 5 (F6), l'upscaling (F3) o la frame generation (F4), oppure usa una finestra più piccola.", dropped));

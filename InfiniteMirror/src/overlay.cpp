@@ -65,12 +65,17 @@ void SetAspect(int a) {
 
 // ------------------------------------------------------------------ statistics
 static std::wstring osdStats, osdText;
-static ULONGLONG flashUntil = 0;               // F3-F7 show the statistics for a moment even when F1 is off
+static ULONGLONG flashUntil = 0;               // F3-F8 show the statistics for a moment even when F1 is off
 
 bool OsdWanted() { return g.osd || GetTickCount64() < flashUntil; }
 
+// amount of sharpening for the core, and its name
+const wchar_t *const kSharpness[4] = { L"0", L"0.5", L"1", L"2" };
+static const wchar_t *const kSharpnessNames[4] = { L"spenta", L"leggera", L"media", L"forte" };
+
 static void ComposeOsd() {
-    std::wstring fx = L"Upscaling F3   " + gUpState + L"\nFrame gen F4   " + gFgState + L"\nDLSS 5 F6      " + gNrState + L"\nSDR→HDR F7     " + gHdrState;
+    std::wstring fx = L"Upscaling F3   " + gUpState + L"\nFrame gen F4   " + gFgState + L"\nDLSS 5 F6      " + gNrState + L"\nSDR→HDR F7     " + gHdrState +
+                      L"\nNitidezza F8   " + (!OwnSink() ? L"non disponibile" : !g.upscale ? L"con l'upscaling acceso" : kSharpnessNames[g.sharpness]);
     if (!IsSwitch()) fx += std::wstring(L"\nMouse/tast. F5 ") + (!g.input ? L"spenti" : IsAndroid() || live.hidConnected ? L"attivi sul telefono" : L"in attesa del Bluetooth");
     osdText = osdStats.empty() ? fx : osdStats + L"\n" + fx + L"\nF1 statistiche · F2 adattamento · F11 schermo intero";
 }
@@ -148,8 +153,9 @@ void SetInput(bool on) {
 
 static void ToggleEffect(DWORD vk) {
     flashUntil = GetTickCount64() + 4000;
+    live.settling = GetTickCount64() + 4000;
     if (!OwnSink()) {
-        AppendLog(L"[video] F3, F4, F6 e F7 funzionano con Decodifica \"GPU Direct3D 12\" e senza l'HDR originale dell'iPhone");
+        AppendLog(L"[video] F3, F4, F6, F7 e F8 funzionano con Decodifica \"GPU Direct3D 12\" e senza l'HDR originale dell'iPhone");
     } else if (vk == VK_F3) {
         g.upscale = !g.upscale;
         Check(CTL_UPSCALE, g.upscale);
@@ -168,6 +174,10 @@ static void ToggleEffect(DWORD vk) {
         SendCmd(g.toHdr ? "prop sdr-to-hdr true" : "prop sdr-to-hdr false");
         gHdrState = g.toHdr ? L"acceso…" : L"spento";
         AppendLog(g.toHdr ? L"[HDR] conversione accesa (F7)" : L"[HDR] conversione spenta (F7)");
+    } else if (vk == VK_F8) {
+        g.sharpness = (g.sharpness + 1) % 4;
+        SendCmd("prop sharpness " + Narrow(kSharpness[g.sharpness]));
+        AppendLog(std::wstring(L"[upscaling] nitidezza ") + kSharpnessNames[g.sharpness] + (g.upscale ? L" (F8)" : L" (F8): si vede con l'upscaling acceso (F3)"));
     } else if (!g.neural && !dlss::Allowed(hMain, false)) {
         gNrState = L"manca il file: pulsante DLSS 5…";
         AppendLog(L"[DLSS 5] prima scegli il file con il pulsante \"DLSS 5…\" e riavvia il ricevitore");
@@ -184,7 +194,7 @@ static void ToggleEffect(DWORD vk) {
 
 // ------------------------------------------------------------------ shortcuts
 // F11 full screen, Esc leave full screen, F1 statistics, F2 fit mode, F3 upscaling, F4 frame generation,
-// F5 mouse and keyboard on the phone, F6 DLSS 5, F7 SDR to HDR. Active while the video window or this app is in front.
+// F5 mouse and keyboard on the phone, F6 DLSS 5, F7 SDR to HDR, F8 sharpness. Active while the video window or this app is in front.
 // A low-level hook is used because GStreamer's video window does not reliably forward function keys.
 static HHOOK hook = nullptr;
 static bool held[256];
@@ -200,7 +210,7 @@ static LRESULT CALLBACK KeyboardHook(int code, WPARAM wp, LPARAM lp) {
         bool mod = (k->flags & LLKHF_ALTDOWN) ||
                    (GetAsyncKeyState(VK_CONTROL) & 0x8000) ||
                    (GetAsyncKeyState(VK_SHIFT) & 0x8000);
-        if (!mod && ((vk >= VK_F1 && vk <= VK_F7) || vk == VK_F11 || (vk == VK_ESCAPE && !KeysGoToPhone()))) {
+        if (!mod && ((vk >= VK_F1 && vk <= VK_F8) || vk == VK_F11 || (vk == VK_ESCAPE && !KeysGoToPhone()))) {
             DWORD pid = 0;
             GetWindowThreadProcessId(GetForegroundWindow(), &pid);
             bool onVideo = pid == ReceiverPid();
@@ -232,7 +242,7 @@ void HandleHotkey(DWORD vk) {
     case VK_ESCAPE: SendCmd("prop fullscreen false"); break;
     case VK_F1: SetOsd(!g.osd); break;
     case VK_F2: SetAspect(g.aspect + 1); break;
-    case VK_F3: case VK_F4: case VK_F6: case VK_F7: ToggleEffect(vk); break;
+    case VK_F3: case VK_F4: case VK_F6: case VK_F7: case VK_F8: ToggleEffect(vk); break;
     case VK_F5:
         if (IsSwitch()) { AppendLog(L"[input] la Switch non accetta mouse e tastiera dal PC"); break; }
         flashUntil = GetTickCount64() + 4000;

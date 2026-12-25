@@ -71,9 +71,10 @@ void Fsr1::Upscale (ID3D12GraphicsCommandList *list, D3D12_GPU_DESCRIPTOR_HANDLE
     draw(list, easu.Get(), picture, con, 0, 0, dst_w, dst_h);
 }
 
-void Fsr1::Sharpen (ID3D12GraphicsCommandList *list, D3D12_GPU_DESCRIPTOR_HANDLE upscaled, int x, int y, int w, int h) {
+void Fsr1::Sharpen (ID3D12GraphicsCommandList *list, D3D12_GPU_DESCRIPTOR_HANDLE upscaled, int x, int y, int w, int h,
+                    float amount) {
     AU1 con[16] = {};
-    FsrRcasCon(con, 0.25f);   /* sharpness in stops: 0 = strongest */
+    FsrRcasCon(con, fmaxf(1.25f - amount, 0.0f));   /* sharpness in stops: 0 = strongest */
     con[4] = (AU1) x;
     con[5] = (AU1) y;
     draw(list, rcas.Get(), upscaled, con, x, y, w, h);

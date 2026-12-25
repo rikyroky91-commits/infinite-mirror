@@ -51,9 +51,10 @@ static std::wstring BuildArgs() {
     if (g.engine == ENGINE_D3D12) {
         add({ L"-vd", L"d3d12h264dec", L"-vc", L"d3d12convert" });
         if (!hdr) {
-            // our own Direct3D 12 window, the same for every source: F3, F4, F6, F7 switch its effects while playing
+            // our own Direct3D 12 window, the same for every source: F3, F4, F6, F7, F8 switch its effects while playing
             sink = L"imd3d12sink";
             if (g.upscale) sink += L" upscaling=true";
+            sink += std::wstring(L" sharpness=") + kSharpness[g.sharpness];
             if (!g.rtx) sink += L" rtx-upscaling=false";
             if (g.framegen) sink += L" frame-generation=true";
             if (g.toHdr) sink += L" sdr-to-hdr=true";

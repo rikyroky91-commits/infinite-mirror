@@ -28,6 +28,7 @@
 #include "im_fsr1.h"
 #include "im_hdr.h"
 #include "im_rtxvsr.h"
+#include "im_sharpen.h"
 #include "im_window.h"
 
 class Presenter : private VideoWindow::Owner {
@@ -38,6 +39,7 @@ public:
         bool hdr = false;                      /* SDR to HDR, while the screen has HDR switched on */
         bool show_at_once = false;             /* lowest latency: tearing allowed, no wait for the screen */
         float neural_intensity = 1.0f;
+        float sharpness = 1.0f;                /* of the upscaled picture: 0 = none */
     };
 
     explicit Presenter (GstElement *sink) : sink(sink) {}
@@ -50,11 +52,12 @@ public:
     void Frame (GstD3D12Frame *frame);
     void SetView (bool keep, float sx, float sy, bool redraw);
     void SetFullscreen (bool on) { window.SetFullscreen(on); }
-    /* switched while the video plays (F3, F4, F6, F7 in Infinite Mirror) */
+    /* switched while the video plays (F3, F4, F6, F7, F8 in Infinite Mirror) */
     void SetUpscaling (bool on);
     void SetRtx (bool on);
     void SetFrameGeneration (bool on);
     void SetHdr (bool on);
+    void SetSharpness (float v);
     void SetNeuralRendering (bool on);
     void SetNeuralIntensity (float v);
     bool Closed () const { return closed; }
@@ -103,6 +106,7 @@ private:
     int bb_w = 0, bb_h = 0;
 
     Fsr1 fsr1;
+    Sharpener sharpener;                       /* after RTX; FSR 1 has its own */
     ComPtr<ID3D12Resource> upscaled;           /* as big as the picture is shown */
     int up_w = 0, up_h = 0;
     RtxUpscaler rtx;
@@ -143,6 +147,7 @@ private:
     void FollowScreen ();
     DXGI_FORMAT BackFormat () const { return hdr_on ? DXGI_FORMAT_R10G10B10A2_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM; }
     bool CreateDrawing ();
+    void CreateUpscaling ();
     bool EnsureSource (int w, int h, DXGI_FORMAT format);
     bool EnsureUpscaled (int w, int h);
     Upscaler ChooseUpscaler (int w, int h);

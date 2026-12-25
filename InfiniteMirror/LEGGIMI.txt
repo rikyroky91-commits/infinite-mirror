@@ -26,6 +26,8 @@ IMPOSTAZIONI
     Upscaling (F3)   – quando la finestra (o lo schermo intero) è più grande del video. Con una NVIDIA RTX
                        usa RTX Video Super Resolution, l'IA del driver, che pulisce anche i difetti di
                        compressione; altrimenti AMD FSR 1. Per usare sempre FSR 1: rtx=0 in settings.ini.
+    Nitidezza (F8)   – dell'immagine ingrandita: spenta, leggera, media (normale) o forte. "Forte" è più incisa
+                       ma rende più visibili anche i difetti del video.
     Frame gen. (F4)  – inserisce un fotogramma generato tra ogni coppia di fotogrammi reali (x2):
                        30 FPS su schermo a 60 Hz diventano 60, 60 FPS su schermo a 120 Hz diventano 120.
                        Il movimento lo calcola il motore dedicato della scheda video (flusso ottico);
@@ -49,7 +51,7 @@ IMPOSTAZIONI
                        Se è troppo lento per gli FPS del video lavora a una risoluzione più bassa.
                        Intensità: neuralIntensity=0..200 in settings.ini (100 = normale).
   Con la frame generation attiva la riga FPS mostra "reali → mostrati", per esempio "30 → 60 (generati)".
-  F3, F4, F6 e F7 funzionano anche mentre guardi: per qualche secondo compare lo stato in sovrimpressione.
+  F3, F4, F6, F7 e F8 funzionano anche mentre guardi: per qualche secondo compare lo stato in sovrimpressione.
 - Latenza:
     Ultra        – ogni fotogramma va a schermo appena decodificato; se lo schermo è più lento tiene
                    solo il più recente (mai ritardo accumulato). Priorità alta, audio WASAPI a bassa
@@ -75,7 +77,7 @@ FINESTRA VIDEO E SCORCIATOIE (con la finestra video in primo piano)
           Riempi  = riempie la finestra tagliando i bordi
           Stira   = riempie deformando
     F3  – upscaling sì/no      F4 – frame generation sì/no
-    F6  – DLSS 5 sì/no         F7 – da SDR a HDR sì/no
+    F6  – DLSS 5 sì/no         F7 – da SDR a HDR sì/no         F8 – nitidezza
           (con "GPU Direct3D 12" e "HDR originale dell'iPhone" spento)
     F5  – mouse e tastiera al telefono / al PC (Android e iPhone)
   Quando la tastiera è del telefono, Esc va al telefono: per uscire dallo schermo intero usa F11.
@@ -151,7 +153,9 @@ NINTENDO SWITCH (CONSOLE CON ATMOSPHÈRE)
     (Ultrahand/Tesla) → ReverseNX-RT → Docked, salva per quel gioco, poi chiudilo e riaprilo.
     Quando arriva 720p il registro dice quale dei casi è, e accanto alla risoluzione compare quella a
     cui disegna il gioco, per esempio "1280 x 720 · il gioco disegna 1600 x 900".
-  - CAVO USB: la qualità resta sempre piena (la console la abbassa da sola soltanto in rete).
+  - CAVO USB: la qualità resta sempre piena (la console la abbassa da sola soltanto in rete). Conviene
+    quindi chiedere la migliore: app Switch Frame Tap → Picture → Quality High, poi riavvia la console.
+    Conta più dell'upscaling, che non può ricreare quello che la compressione ha tolto.
     1. Sulla console: app Switch Frame Tap → Stream → Connection → "USB - PC viewer" (in NXBeam:
        overlay → USB mode), poi riavvia la console.
     2. Usa un cavo da USB-A (lato PC) a USB-C: con un cavo da USB-C a USB-C il PC può non vederla.

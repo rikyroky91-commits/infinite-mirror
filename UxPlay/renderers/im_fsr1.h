@@ -22,7 +22,8 @@ public:
      * Upscale fills a render target of dst_w x dst_h; Sharpen writes it at x, y of the current target. */
     void Upscale (ID3D12GraphicsCommandList *list, D3D12_GPU_DESCRIPTOR_HANDLE picture, int src_w, int src_h,
                   int dst_w, int dst_h);
-    void Sharpen (ID3D12GraphicsCommandList *list, D3D12_GPU_DESCRIPTOR_HANDLE upscaled, int x, int y, int w, int h);
+    void Sharpen (ID3D12GraphicsCommandList *list, D3D12_GPU_DESCRIPTOR_HANDLE upscaled, int x, int y, int w, int h,
+                  float amount);           /* 1 = normal */
 
 private:
     ComPtr<ID3D12PipelineState> easu, rcas;

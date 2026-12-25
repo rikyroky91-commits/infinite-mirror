@@ -92,13 +92,13 @@ static void ApplySourceUi() {
                                     : L"Il bitrate lo decide l'iPhone (in base a risoluzione, FPS e rete): qui vedi quello reale.");
     std::wstring help = nx ?
         L"Sulla Switch, in Switch Frame Tap o NXBeam, scegli USB (cavo da USB-A a USB-C, console fuori dal dock: qualità "
-        L"sempre piena) o Rete, riavvia la console e apri un gioco. Immagine a 720p: Qualità e 1080p…" : droid ?
+        L"sempre piena) o Rete, riavvia la console e apri un gioco." : droid ?
         L"La prima volta: pulsante Telefoni…, per il cavo USB o per abbinare il telefono senza cavo. "
         L"\"Desktop wireless\" apre DeX su uno schermo a parte: il telefono resta libero." :
         L"Sull'iPhone: Centro di Controllo → Duplica schermo → scegli il nome. Stessa rete o modalità diretta. "
         L"Mouse e tastiera: l'iPhone li vede come accessorio Bluetooth con il nome del PC.";
     SetText(CTL_HELP, help + L"\nNella finestra video: F11 schermo intero · F1 statistiche · F2 adattamento · "
-                             L"F3 upscaling · F4 frame gen · F6 DLSS 5 · F7 HDR" + (nx ? L"" : L" · F5 mouse e tastiera"));
+                             L"F3 upscaling · F4 frame gen · F6 DLSS 5 · F7 HDR · F8 nitidezza" + (nx ? L"" : L" · F5 mouse e tastiera"));
     SetText(CTL_START, nx ? L"Avvia (Switch)" : droid ? L"Avvia (Android)" : L"Avvia ricevitore");
     UpdateDependentControls();
 }
