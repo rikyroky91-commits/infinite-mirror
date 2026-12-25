@@ -19,7 +19,7 @@ void NewSession() {
     live = Live();
     recentNetMins.clear();
     lastSource.clear();
-    nx::Reset();
+    nx::NewSession();
     const wchar_t *no = L"non disponibile (decodifica/HDR)";
     gUpState = !OwnSink() ? no : g.upscale ? L"acceso" : L"spento";
     gFgState = !OwnSink() ? no : g.framegen ? L"accesa" : L"spenta";
@@ -131,12 +131,12 @@ static void OnStats(const std::string &line) {
     SetText(CTL_ST_STATE, L"In trasmissione");
     SetOsdStats(Format(L"FPS            %ls\n"
                        L"Bitrate        %.1f Mbit/s%ls\n"
-                       L"Video          %ls  %dx%d\n"
+                       L"Video          %ls  %ls\n"
                        L"%ls%ls\n"
                        L"Ritardo PC     %ls\n"
                        L"Scartati       %ls\n"
                        L"Adattamento    %ls",
-                       fpsText.c_str(), kbps / 1000.0, quality.c_str(), Widen(codec).c_str(), live.videoW, live.videoH,
+                       fpsText.c_str(), kbps / 1000.0, quality.c_str(), Widen(codec).c_str(), nx::SizeText().c_str(),
                        IsSwitch() ? L"Switch         " : IsAndroid() ? L"Android→PC     " : L"iPhone→PC      ", osdNet.c_str(),
                        osdPc.c_str(), ultra ? (std::to_wstring(dropped) + L"/s").c_str() : L"—", kAspectNames[g.aspect]));
 }
@@ -165,6 +165,7 @@ static void OnStatus(const std::string &rest) {
     if (p[1].empty()) return;                  // the picture is back: the statistics will say so
     const wchar_t *who = IsSwitch() ? L"[Switch] " : L"[Android] ";
     SetText(CTL_ST_STATE, Widen(p[1]));
+    if (IsSwitch()) nx::OnGame();
     AppendLog(who + Widen(p[1]) + (p[2].empty() ? L"" : L" — " + Widen(p[2])));
 }
 

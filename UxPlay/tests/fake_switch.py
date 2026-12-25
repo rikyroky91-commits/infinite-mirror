@@ -58,11 +58,14 @@ def main():
     p.add_argument("--size", default="1280x720", help="of the pictures in the folder")
     p.add_argument("--usb", help="name of the pipe that stands for the cable")
     p.add_argument("--damage", type=float, default=0, help="USB: a cut transfer every N seconds, and one before the start")
+    p.add_argument("--rhythm", help="pictures a second and for how long, as in a game that loads: 60:5,0:2,20:4,30:8,60:20")
     p.add_argument("--log", default="encoding 1280x720 (the handheld picture, 1:1)", help="what its log says about the size")
+    p.add_argument("--game", default="1920x1080", help="what the game draws, for its log")
     o = p.parse_args()
     width, height = map(int, o.size.split("x"))
     ini = open(o.ini, "rb").read() if o.ini else b"quality = high\nmax_resolution = 1080\nscale_to_1080 = 0\n"
     report = (b"\n===== config.ini =====\n" + ini + b"\n===== log =====\n" + b"nothing of interest\n" * 1500 +
+              b"   nvstream: game swapchain " + o.game.encode() + b" stride 1920 px, block height 2^4, 3 slot(s) of 8355840 B, format 0x1\n"
               b"   nvstream: " + o.log.encode() + b"\n   nvstream: network rate control - QP 20 now, 20-23 this window "
               b"(quality setting 20), sender busy 12% on average\n\n===== end =====\n")
     aus = [open(f, "rb").read() for f in sorted(glob.glob(os.path.join(o.folder, "au*.h264")))]
@@ -106,6 +109,8 @@ def main():
         threading.Thread(target=reader, daemon=True).start()
         start = time.perf_counter()
         n, i, out = 0, 0, b""
+        rhythm = [tuple(map(float, x.split(":"))) for x in o.rhythm.split(",")] if o.rhythm else []
+        due = 0.0
         damage = 0
         try:
             if o.usb and o.damage:
@@ -136,7 +141,14 @@ def main():
                 if not o.burst or n % max(1, round(o.burst * 60 / 1000)) == 0:
                     c.sendall(out)
                     out = b""
-                delay = start + n / 60 - time.perf_counter()
+                rate, until = 60, 0
+                for fps, seconds in rhythm:
+                    until += seconds
+                    if due < until:
+                        rate = fps
+                        break
+                due = due + 1 / rate if rate else until
+                delay = start + due - time.perf_counter()
                 if delay > 0:
                     time.sleep(delay)
                 if first and o.drop_after and time.perf_counter() - start > o.drop_after:

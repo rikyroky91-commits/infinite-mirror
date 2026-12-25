@@ -320,7 +320,9 @@ static void handle_status(const uint8_t *buf, uint32_t n, char *last, size_t las
 /* The console's report, for the GUI: its settings ("@@NXINI key = value"), the last thing its log says about size
  * and quality ("@@NXLOG text"), then "@@NXEND". The rest stays here. */
 static void handle_report(char *text) {
-    static const char *const about[] = { "nvstream: encoding ", "network rate control", "the game's picture size", "nvstream: content " };
+    static const char *const about[] = { "nvstream: encoding ", "network rate control", "the game's picture size", "nvstream: content ",
+                                         "game swapchain ", "the game presents " };
+    enum { SWAPCHAIN = 4, PRESENTS = 5 };
     char *last[G_N_ELEMENTS(about)] = { NULL };
     enum { OTHER, SETTINGS, LOG } part = OTHER;
     for (char *line = text, *next; line; line = next) {
@@ -335,6 +337,7 @@ static void handle_report(char *text) {
             im_live_report("@@NXINI %.200s", line);
         } else if (part == LOG) {
             for (size_t i = 0; i < G_N_ELEMENTS(about); i++) if (strstr(line, about[i])) last[i] = line;
+            if (last[SWAPCHAIN] == line) last[PRESENTS] = NULL;   /* another game: how much it shows is not known yet */
         }
     }
     for (size_t i = 0; i < G_N_ELEMENTS(about); i++) if (last[i]) im_live_report("@@NXLOG %.300s", last[i]);

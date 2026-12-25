@@ -65,9 +65,13 @@ private:
     LARGE_INTEGER last_frame = {}, rate_start = {};
     int refresh_hz = 60, refresh_check = 0;
     int rate_frames = 0;
+    LARGE_INTEGER presented = {};      /* when the last real picture had been handed over */
+    int late = 0;                      /* pictures in a row that were already waiting then */
+    bool single = false;               /* this one is shown once: no picture in between */
     unsigned rate_generated = 0;
 
     float Measure (HWND hwnd);
+    void CatchUp (bool new_frame);
     static ffxReturnCode_t Generate (ffxDispatchDescFrameGeneration *params, void *user);
 };
 

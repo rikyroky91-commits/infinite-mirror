@@ -10,6 +10,8 @@
 
 #include <windowsx.h>
 #include <algorithm>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include "im_d3d12.h"
 
@@ -151,6 +153,10 @@ void VideoWindow::Loop (int w, int h, bool start_fullscreen) {
     RECT r = { 0, 0, (LONG) (w * fit), (LONG) (h * fit) };
     AdjustWindowRectEx(&r, WS_OVERLAPPEDWINDOW, FALSE, 0);
     int ww = r.right - r.left, wh = r.bottom - r.top;
+    /* for tests, "x,y,w,h": there and without taking the focus, so that nobody at the PC is disturbed */
+    int tx = 0, ty = 0, tw = 0, th = 0;
+    const char *place = getenv("IM_WINDOW");
+    const bool test = place && sscanf(place, "%d,%d,%d,%d", &tx, &ty, &tw, &th) == 4;
     HWND win = CreateWindowExW(0, L"InfiniteMirrorVideo", title.c_str(), WS_OVERLAPPEDWINDOW,
                                mi.rcWork.left + (area_w - ww) / 2, mi.rcWork.top + (area_h - wh) / 2, ww, wh,
                                NULL, NULL, GetModuleHandleW(NULL), this);
@@ -160,7 +166,8 @@ void VideoWindow::Loop (int w, int h, bool start_fullscreen) {
         client_w = c.right;
         client_h = c.bottom;
         hwnd = win;
-        ShowWindow(win, SW_SHOWNORMAL);
+        if (test) SetWindowPos(win, HWND_BOTTOM, tx, ty, tw, th, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        else ShowWindow(win, SW_SHOWNORMAL);
         if (start_fullscreen) ApplyFullscreen(true);
     }
     SetEvent(ready);

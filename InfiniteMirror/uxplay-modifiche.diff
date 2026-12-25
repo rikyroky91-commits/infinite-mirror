@@ -3569,10 +3569,10 @@ index 0000000..62da86d
 +#endif
 diff --git b/renderers/im_framegen.cpp b/renderers/im_framegen.cpp
 new file mode 100644
-index 0000000..09442c1
+index 0000000..63d23b0
 --- /dev/null
 +++ b/renderers/im_framegen.cpp
-@@ -0,0 +1,341 @@
+@@ -0,0 +1,363 @@
 +/*
 + * Infinite Mirror - AMD FSR 3 frame generation (see im_framegen.h).
 + *
@@ -3638,12 +3638,12 @@ index 0000000..09442c1
 +/* AMD's swap chain asks for the frame in between, from inside Present() */
 +ffxReturnCode_t FrameGeneration::Generate (ffxDispatchDescFrameGeneration *params, void *user) {
 +    FrameGeneration *self = (FrameGeneration *) user;
-+    generated += params->numGeneratedFrames;
++    if (!self->single) generated += params->numGeneratedFrames;
 +    if (!self->flow) return ffx.dispatch(&self->fg_ctx, &params->header);
 +    ID3D12GraphicsCommandList *list = (ID3D12GraphicsCommandList *) params->commandList;
 +    ID3D12Resource *output = (ID3D12Resource *) params->outputs[0].resource;
 +    ID3D12Resource *now = self->shown[self->shown_index].Get(), *last = self->shown[!self->shown_index].Get();
-+    if (self->motion.Valid()) {
++    if (self->motion.Valid() && !self->single) {
 +        self->motion.Interpolate(list, last, now, output, self->area);
 +    } else {
 +        im_barrier(list, now, IM_SHADER_READ, D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -3679,6 +3679,14 @@ index 0000000..09442c1
 +    ffxReturnCode_t rc = ffx.create(&swap_ctx, &sc.header, NULL);
 +    if (rc == FFX_API_RETURN_OK && proxy) {
 +        swap.Attach(proxy);
++        /* After a slow stretch (a game that loads) AMD's default margin, 0.1 ms, kept the slow pace for another 10 s and
++         * more, and up to 37 real pictures a second were lost meanwhile. This is the value its header suggests. */
++        FfxApiSwapchainFramePacingTuning pacing = { 0.75f, 0.1f, false, 2, false };
++        ffxConfigureDescFrameGenerationSwapChainKeyValueDX12 kv = {};
++        kv.header.type = FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_KEYVALUE_DX12;
++        kv.key = FFX_API_CONFIGURE_FG_SWAPCHAIN_KEY_FRAMEPACINGTUNING;
++        kv.ptr = &pacing;
++        ffx.configure(&swap_ctx, &kv.header);
 +    } else {
 +        swap_ctx = nullptr;
 +        why = "the FSR swap chain could not be created (code " + std::to_string(rc) + ")";
@@ -3835,11 +3843,24 @@ index 0000000..09442c1
 +    return delta;
 +}
 +
++/* When the next picture is already waiting several times in a row, the screen is behind: show one picture once instead of
++ * twice. So a made up picture is lost and not a real one, and nothing waits longer than needed (60 fps on a 120 Hz
++ * screen: 17 ms before, 2-3 ms now). */
++void FrameGeneration::CatchUp (bool new_frame) {
++    LARGE_INTEGER now;
++    QueryPerformanceCounter(&now);
++    const bool waiting = new_frame && presented.QuadPart && seconds(presented, now) < 0.0015;
++    late = waiting ? late + 1 : 0;
++    single = generating && flow && late >= 3;
++    if (single) late = 0;
++}
++
 +void FrameGeneration::Prepare (ID3D12GraphicsCommandList *list, IDXGISwapChain4 *swap, ID3D12Resource *target, HWND hwnd,
 +                               const RECT &picture, bool new_frame) {
 +    searching = false;
 +    if (!fg_ctx) return;
 +    float delta_ms = new_frame ? Measure(hwnd) : 16.7f;
++    CatchUp(new_frame);
 +    ffxConfigureDescFrameGeneration cfg = {};
 +    cfg.header.type = FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION;
 +    cfg.swapChain = swap;
@@ -3848,7 +3869,7 @@ index 0000000..09442c1
 +    cfg.frameGenerationEnabled = generating;
 +    cfg.allowAsyncWorkloads = false;
 +    cfg.flags = 0;
-+    cfg.onlyPresentGenerated = false;
++    cfg.onlyPresentGenerated = single;
 +    cfg.generationRect = { picture.left, picture.top, picture.right - picture.left, picture.bottom - picture.top };
 +    cfg.frameID = frame_id;
 +    ffx.configure(&fg_ctx, &cfg.header);
@@ -3903,6 +3924,7 @@ index 0000000..09442c1
 +    if (!new_frame || !swap_ctx) return;
 +    LARGE_INTEGER now;
 +    QueryPerformanceCounter(&now);
++    presented = now;
 +    rate_frames++;
 +    double s = rate_start.QuadPart ? seconds(rate_start, now) : 0;
 +    if (rate_start.QuadPart && s < 1.0) return;
@@ -3916,10 +3938,10 @@ index 0000000..09442c1
 +}
 diff --git b/renderers/im_framegen.h b/renderers/im_framegen.h
 new file mode 100644
-index 0000000..cb6aa7f
+index 0000000..14c0ff8
 --- /dev/null
 +++ b/renderers/im_framegen.h
-@@ -0,0 +1,74 @@
+@@ -0,0 +1,78 @@
 +/*
 + * Infinite Mirror - frame generation: a picture in between every two that arrive.
 + *
@@ -3987,9 +4009,13 @@ index 0000000..cb6aa7f
 +    LARGE_INTEGER last_frame = {}, rate_start = {};
 +    int refresh_hz = 60, refresh_check = 0;
 +    int rate_frames = 0;
++    LARGE_INTEGER presented = {};      /* when the last real picture had been handed over */
++    int late = 0;                      /* pictures in a row that were already waiting then */
++    bool single = false;               /* this one is shown once: no picture in between */
 +    unsigned rate_generated = 0;
 +
 +    float Measure (HWND hwnd);
++    void CatchUp (bool new_frame);
 +    static ffxReturnCode_t Generate (ffxDispatchDescFrameGeneration *params, void *user);
 +};
 +
@@ -6961,10 +6987,10 @@ index 0000000..9a75281
 +#endif /* _WIN32 */
 diff --git b/renderers/im_window.cpp b/renderers/im_window.cpp
 new file mode 100644
-index 0000000..508acc4
+index 0000000..bef2438
 --- /dev/null
 +++ b/renderers/im_window.cpp
-@@ -0,0 +1,452 @@
+@@ -0,0 +1,459 @@
 +/*
 + * Infinite Mirror - the video window (see im_window.h).
 + *
@@ -6977,6 +7003,8 @@ index 0000000..508acc4
 +
 +#include <windowsx.h>
 +#include <algorithm>
++#include <stdio.h>
++#include <stdlib.h>
 +#include <string.h>
 +#include "im_d3d12.h"
 +
@@ -7118,6 +7146,10 @@ index 0000000..508acc4
 +    RECT r = { 0, 0, (LONG) (w * fit), (LONG) (h * fit) };
 +    AdjustWindowRectEx(&r, WS_OVERLAPPEDWINDOW, FALSE, 0);
 +    int ww = r.right - r.left, wh = r.bottom - r.top;
++    /* for tests, "x,y,w,h": there and without taking the focus, so that nobody at the PC is disturbed */
++    int tx = 0, ty = 0, tw = 0, th = 0;
++    const char *place = getenv("IM_WINDOW");
++    const bool test = place && sscanf(place, "%d,%d,%d,%d", &tx, &ty, &tw, &th) == 4;
 +    HWND win = CreateWindowExW(0, L"InfiniteMirrorVideo", title.c_str(), WS_OVERLAPPEDWINDOW,
 +                               mi.rcWork.left + (area_w - ww) / 2, mi.rcWork.top + (area_h - wh) / 2, ww, wh,
 +                               NULL, NULL, GetModuleHandleW(NULL), this);
@@ -7127,7 +7159,8 @@ index 0000000..508acc4
 +        client_w = c.right;
 +        client_h = c.bottom;
 +        hwnd = win;
-+        ShowWindow(win, SW_SHOWNORMAL);
++        if (test) SetWindowPos(win, HWND_BOTTOM, tx, ty, tw, th, SWP_NOACTIVATE | SWP_SHOWWINDOW);
++        else ShowWindow(win, SW_SHOWNORMAL);
 +        if (start_fullscreen) ApplyFullscreen(true);
 +    }
 +    SetEvent(ready);
@@ -7516,10 +7549,10 @@ index 0000000..82a1374
 +#endif
 diff --git b/renderers/nx_source.c b/renderers/nx_source.c
 new file mode 100644
-index 0000000..6cbfbfe
+index 0000000..22e3ed7
 --- /dev/null
 +++ b/renderers/nx_source.c
-@@ -0,0 +1,500 @@
+@@ -0,0 +1,503 @@
 +/*
 + * Infinite Mirror - Nintendo Switch source (see nx_source.h).
 + *
@@ -7842,7 +7875,9 @@ index 0000000..6cbfbfe
 +/* The console's report, for the GUI: its settings ("@@NXINI key = value"), the last thing its log says about size
 + * and quality ("@@NXLOG text"), then "@@NXEND". The rest stays here. */
 +static void handle_report(char *text) {
-+    static const char *const about[] = { "nvstream: encoding ", "network rate control", "the game's picture size", "nvstream: content " };
++    static const char *const about[] = { "nvstream: encoding ", "network rate control", "the game's picture size", "nvstream: content ",
++                                         "game swapchain ", "the game presents " };
++    enum { SWAPCHAIN = 4, PRESENTS = 5 };
 +    char *last[G_N_ELEMENTS(about)] = { NULL };
 +    enum { OTHER, SETTINGS, LOG } part = OTHER;
 +    for (char *line = text, *next; line; line = next) {
@@ -7857,6 +7892,7 @@ index 0000000..6cbfbfe
 +            im_live_report("@@NXINI %.200s", line);
 +        } else if (part == LOG) {
 +            for (size_t i = 0; i < G_N_ELEMENTS(about); i++) if (strstr(line, about[i])) last[i] = line;
++            if (last[SWAPCHAIN] == line) last[PRESENTS] = NULL;   /* another game: how much it shows is not known yet */
 +        }
 +    }
 +    for (size_t i = 0; i < G_N_ELEMENTS(about); i++) if (last[i]) im_live_report("@@NXLOG %.300s", last[i]);
@@ -9098,10 +9134,10 @@ index 4a6e012..9c4e3d9 100644
  void video_renderer_set_device_model(const char *model, const char *name);
 diff --git b/tests/fake_switch.py b/tests/fake_switch.py
 new file mode 100644
-index 0000000..05d8815
+index 0000000..724b033
 --- /dev/null
 +++ b/tests/fake_switch.py
-@@ -0,0 +1,151 @@
+@@ -0,0 +1,163 @@
 +#!/usr/bin/env python3
 +"""Infinite Mirror - pretends to be a Switch running Switch Frame Tap (SFTR v2, port 9950 or a USB cable).
 +
@@ -9162,11 +9198,14 @@ index 0000000..05d8815
 +    p.add_argument("--size", default="1280x720", help="of the pictures in the folder")
 +    p.add_argument("--usb", help="name of the pipe that stands for the cable")
 +    p.add_argument("--damage", type=float, default=0, help="USB: a cut transfer every N seconds, and one before the start")
++    p.add_argument("--rhythm", help="pictures a second and for how long, as in a game that loads: 60:5,0:2,20:4,30:8,60:20")
 +    p.add_argument("--log", default="encoding 1280x720 (the handheld picture, 1:1)", help="what its log says about the size")
++    p.add_argument("--game", default="1920x1080", help="what the game draws, for its log")
 +    o = p.parse_args()
 +    width, height = map(int, o.size.split("x"))
 +    ini = open(o.ini, "rb").read() if o.ini else b"quality = high\nmax_resolution = 1080\nscale_to_1080 = 0\n"
 +    report = (b"\n===== config.ini =====\n" + ini + b"\n===== log =====\n" + b"nothing of interest\n" * 1500 +
++              b"   nvstream: game swapchain " + o.game.encode() + b" stride 1920 px, block height 2^4, 3 slot(s) of 8355840 B, format 0x1\n"
 +              b"   nvstream: " + o.log.encode() + b"\n   nvstream: network rate control - QP 20 now, 20-23 this window "
 +              b"(quality setting 20), sender busy 12% on average\n\n===== end =====\n")
 +    aus = [open(f, "rb").read() for f in sorted(glob.glob(os.path.join(o.folder, "au*.h264")))]
@@ -9210,6 +9249,8 @@ index 0000000..05d8815
 +        threading.Thread(target=reader, daemon=True).start()
 +        start = time.perf_counter()
 +        n, i, out = 0, 0, b""
++        rhythm = [tuple(map(float, x.split(":"))) for x in o.rhythm.split(",")] if o.rhythm else []
++        due = 0.0
 +        damage = 0
 +        try:
 +            if o.usb and o.damage:
@@ -9240,7 +9281,14 @@ index 0000000..05d8815
 +                if not o.burst or n % max(1, round(o.burst * 60 / 1000)) == 0:
 +                    c.sendall(out)
 +                    out = b""
-+                delay = start + n / 60 - time.perf_counter()
++                rate, until = 60, 0
++                for fps, seconds in rhythm:
++                    until += seconds
++                    if due < until:
++                        rate = fps
++                        break
++                due = due + 1 / rate if rate else until
++                delay = start + due - time.perf_counter()
 +                if delay > 0:
 +                    time.sleep(delay)
 +                if first and o.drop_after and time.perf_counter() - start > o.drop_after:

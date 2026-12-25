@@ -13,7 +13,8 @@ static std::vector<std::string> logLines;      // what its log says about size a
 static enum { IDLE, WAITING, DONE } report;    // since the console connected
 static int askedAt;                            // live.seconds
 static bool silent;                            // it did not answer: an older module
-static bool explained;                         // why the picture is 720p
+static std::wstring explained;                 // what was last said about 720p
+static int askAt = 5;                          // live.seconds: the console first settles on a size
 static double qpNow, qpBest;                   // average of the last second; the finest second so far; 0 = none yet
 static int coarse;                             // seconds in a row clearly coarser than the console's setting
 static bool said;                              // that it is
@@ -33,6 +34,7 @@ void Reset() {
     report = IDLE;
     silent = said = false;
     askedAt = coarse = 0;
+    askAt = 5;
     qpNow = qpBest = 0;
 }
 
@@ -45,25 +47,33 @@ static void Ask() {
     SendCmd("report");
 }
 
-static bool LogSays(const char *what) {
-    for (auto &l : logLines) if (l.find(what) != std::string::npos) return true;
-    return false;
+void NewSession() {
+    Reset();
+    explained.clear();
 }
+
+void OnGame() {
+    if (report != WAITING) report = IDLE;
+    askAt = live.seconds + 5;
+}
+
+static bool Low() { return live.videoH > 0 && live.videoH <= 720; }
 
 // why the picture is 720p, and what to do
 static std::wstring Why720() {
     const std::wstring app = L"sulla console: app Switch Frame Tap → Picture → ";
-    if (nxcfg::Get(settings, "max_resolution") == "720")
-        return L"la console è impostata per non superare 720p. Rimedio " + app + L"Maximum resolution → 1080p.";
-    if (LogSays("(the VIC scales the picture)")) {
-        if (nxcfg::Get(settings, "scale_to_1080") == "1") return L"il gioco disegna più di 720p ma alla cattura manca memoria: riavvia il gioco.";
-        return L"nel dock questo gioco disegna meno di 1080p (per esempio 1600x900) e la console in quel caso scende a 720p. Rimedio " + app +
+    int w, h;
+    const nxcfg::Why why = nxcfg::Why720(settings, logLines, w, h);
+    if (why == nxcfg::CAPPED) return L"la console è impostata per non superare 720p. Rimedio " + app + L"Maximum resolution → 1080p.";
+    if (why == nxcfg::NO_MEMORY) return L"il gioco disegna più di 720p ma alla cattura manca memoria: riavvia il gioco.";
+    if (why == nxcfg::DRAWS_LESS)
+        return (w ? Format(L"il gioco disegna a %dx%d, non a 1080p", w, h) : std::wstring(L"il gioco disegna meno di 1080p (per esempio 1600x900)")) +
+               L", e la console in quel caso manda 720p. ReverseNX e overclock non lo cambiano. Rimedio " + app +
                L"Scale other docked sizes up to 1080p → acceso.";
-    }
     if (live.usb)
         return L"con il cavo la console è in modalità portatile, e lì i giochi disegnano a 720p. Per il 1080p serve ReverseNX-RT su Docked per "
                L"questo gioco: salva, poi chiudi e riapri il gioco (serve SaltyNX attivo).";
-    if (LogSays("(the handheld picture"))
+    if (why == nxcfg::HANDHELD)
         return L"il gioco disegna l'immagine della modalità portatile: ReverseNX qui non sta avendo effetto. Mettilo su Docked per questo gioco, "
                L"salva, poi chiudi e riapri il gioco (serve SaltyNX attivo). Con la console nel dock non serve ReverseNX.";
     return L"il gioco disegna l'immagine della modalità portatile, oppure una dimensione diversa da 1080p. Nel dock il 1080p è automatico; in "
@@ -71,24 +81,39 @@ static std::wstring Why720() {
            L"Maximum resolution → 1080p e Scale other docked sizes up to 1080p → acceso.";
 }
 
+// the same in a few words, next to the size
+std::wstring SizeText() {
+    std::wstring size = Format(L"%d x %d", live.videoW, live.videoH);
+    if (!IsSwitch() || !Low() || report != DONE) return size;
+    int w, h;
+    switch (nxcfg::Why720(settings, logLines, w, h)) {
+    case nxcfg::CAPPED: return size + L"  ·  limite impostato sulla console";
+    case nxcfg::HANDHELD: return size + L"  ·  il gioco è in modalità portatile";
+    case nxcfg::DRAWS_LESS: return size + (w ? Format(L"  ·  il gioco disegna %d x %d", w, h) : L"  ·  il gioco disegna meno di 1080p");
+    case nxcfg::NO_MEMORY: return size + L"  ·  memoria insufficiente, riavvia il gioco";
+    default: return size;
+    }
+}
+
 static void Refresh();
 
 // once a second while the console sends
 void EverySecond() {
-    const bool low = live.videoH > 0 && live.videoH <= 720;
+    const bool low = Low();
     if (report == WAITING && live.seconds - askedAt >= 5) {
         report = DONE;
         silent = true;
     }
     if (live.videoH > 720) {
-        explained = false;                     // if it goes back to 720p, look again
+        explained.clear();                     // if it goes back to 720p, look again
         if (report == DONE && !dlg) report = IDLE;
-    } else if (low && !explained && report == DONE) {
-        explained = true;
+    } else if (low && report == DONE && explained != Why720()) {
+        explained = Why720();
         for (auto &l : logLines) AppendLog(L"[console] " + Widen(l));
-        AppendLog(L"[Switch] video a 720p: " + Why720());
+        AppendLog(L"[Switch] video a 720p: " + explained);
     }
-    if (report == IDLE && live.seconds >= 5 && ((low && !explained) || (settings.empty() && qpNow > 26))) Ask();
+    SetText(CTL_ST_RES, SizeText());
+    if (report == IDLE && live.seconds >= askAt && (low || (settings.empty() && qpNow > 26))) Ask();
     Refresh();
 }
 

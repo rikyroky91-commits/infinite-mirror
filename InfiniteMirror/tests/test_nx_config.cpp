@@ -20,6 +20,22 @@ int main() {
     CHECK(Qp("") == 20 && Qp(ini) == 24 && Qp("quality = low\n") == 28 && Qp("quality = low\nqp = 12\n") == 12);
     CHECK(Qp("quality = low\nqp = 41\n") == 28 && Qp("qp = x\n") == 20 && Qp("qp =\n") == 20 && Qp("qp = 999999999999\n") == 20);
     CHECK(Mbps(20, true) == 80 && Mbps(26, true) == 40 && Mbps(20, false) == 40);
+
+    // why 720p: the lines are those of the console's log
+    int w, h;
+    const std::string free = "max_resolution = 1080\nscale_to_1080 = 0\n", up = "scale_to_1080 = 1\n";
+    const std::string vic = "nvstream: encoding 1280x720 (the VIC scales the picture)";
+    const std::string big = vic + "; pipelined: the next frame is read while this one encodes";
+    const std::string s900 = "nvstream: game swapchain 1600x900 stride 1600 px, block height 2^4", s1080 = "nvstream: game swapchain 1920x1080 stride 1920 px";
+    CHECK(Why720(ini, { big, s900 }, w, h) == CAPPED);
+    CHECK(Why720(free, { "nvstream: encoding 1280x720 (the handheld picture, 1:1)", s1080 }, w, h) == HANDHELD);
+    CHECK(Why720(free, { big, s900 }, w, h) == DRAWS_LESS && w == 1600 && h == 900);
+    CHECK(Why720(free, { big }, w, h) == DRAWS_LESS && w == 0);
+    CHECK(Why720(free, { big, s900, "nvf: the game presents 1280x720 of its 1600x900 picture - the VIC converts only that part" }, w, h) == HANDHELD && w == 1280);
+    CHECK(Why720(free, { big, s900, "nvf: the game presents 1600x900 of its 1600x900 picture - the VIC converts all of it" }, w, h) == DRAWS_LESS);
+    CHECK(Why720(free, { vic, "nvstream: game swapchain 1280x720 stride 1280 px" }, w, h) == HANDHELD);
+    CHECK(Why720(free, { big, s1080 }, w, h) == NO_MEMORY && Why720(up, { big, s900 }, w, h) == NO_MEMORY);
+    CHECK(Why720(free, { vic }, w, h) == UNKNOWN && Why720("", {}, w, h) == UNKNOWN);
     printf("nx_config: %d failed\n", failures);
     return failures != 0;
 }

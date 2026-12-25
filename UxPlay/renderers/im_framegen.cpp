@@ -63,12 +63,12 @@ static std::atomic<unsigned> generated{0};       /* frames made so far; the call
 /* AMD's swap chain asks for the frame in between, from inside Present() */
 ffxReturnCode_t FrameGeneration::Generate (ffxDispatchDescFrameGeneration *params, void *user) {
     FrameGeneration *self = (FrameGeneration *) user;
-    generated += params->numGeneratedFrames;
+    if (!self->single) generated += params->numGeneratedFrames;
     if (!self->flow) return ffx.dispatch(&self->fg_ctx, &params->header);
     ID3D12GraphicsCommandList *list = (ID3D12GraphicsCommandList *) params->commandList;
     ID3D12Resource *output = (ID3D12Resource *) params->outputs[0].resource;
     ID3D12Resource *now = self->shown[self->shown_index].Get(), *last = self->shown[!self->shown_index].Get();
-    if (self->motion.Valid()) {
+    if (self->motion.Valid() && !self->single) {
         self->motion.Interpolate(list, last, now, output, self->area);
     } else {
         im_barrier(list, now, IM_SHADER_READ, D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -104,6 +104,14 @@ ComPtr<IDXGISwapChain4> FrameGeneration::CreateSwapChain (IDXGIFactory2 *factory
     ffxReturnCode_t rc = ffx.create(&swap_ctx, &sc.header, NULL);
     if (rc == FFX_API_RETURN_OK && proxy) {
         swap.Attach(proxy);
+        /* After a slow stretch (a game that loads) AMD's default margin, 0.1 ms, kept the slow pace for another 10 s and
+         * more, and up to 37 real pictures a second were lost meanwhile. This is the value its header suggests. */
+        FfxApiSwapchainFramePacingTuning pacing = { 0.75f, 0.1f, false, 2, false };
+        ffxConfigureDescFrameGenerationSwapChainKeyValueDX12 kv = {};
+        kv.header.type = FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_KEYVALUE_DX12;
+        kv.key = FFX_API_CONFIGURE_FG_SWAPCHAIN_KEY_FRAMEPACINGTUNING;
+        kv.ptr = &pacing;
+        ffx.configure(&swap_ctx, &kv.header);
     } else {
         swap_ctx = nullptr;
         why = "the FSR swap chain could not be created (code " + std::to_string(rc) + ")";
@@ -260,11 +268,24 @@ float FrameGeneration::Measure (HWND hwnd) {
     return delta;
 }
 
+/* When the next picture is already waiting several times in a row, the screen is behind: show one picture once instead of
+ * twice. So a made up picture is lost and not a real one, and nothing waits longer than needed (60 fps on a 120 Hz
+ * screen: 17 ms before, 2-3 ms now). */
+void FrameGeneration::CatchUp (bool new_frame) {
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    const bool waiting = new_frame && presented.QuadPart && seconds(presented, now) < 0.0015;
+    late = waiting ? late + 1 : 0;
+    single = generating && flow && late >= 3;
+    if (single) late = 0;
+}
+
 void FrameGeneration::Prepare (ID3D12GraphicsCommandList *list, IDXGISwapChain4 *swap, ID3D12Resource *target, HWND hwnd,
                                const RECT &picture, bool new_frame) {
     searching = false;
     if (!fg_ctx) return;
     float delta_ms = new_frame ? Measure(hwnd) : 16.7f;
+    CatchUp(new_frame);
     ffxConfigureDescFrameGeneration cfg = {};
     cfg.header.type = FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION;
     cfg.swapChain = swap;
@@ -273,7 +294,7 @@ void FrameGeneration::Prepare (ID3D12GraphicsCommandList *list, IDXGISwapChain4 
     cfg.frameGenerationEnabled = generating;
     cfg.allowAsyncWorkloads = false;
     cfg.flags = 0;
-    cfg.onlyPresentGenerated = false;
+    cfg.onlyPresentGenerated = single;
     cfg.generationRect = { picture.left, picture.top, picture.right - picture.left, picture.bottom - picture.top };
     cfg.frameID = frame_id;
     ffx.configure(&fg_ctx, &cfg.header);
@@ -328,6 +349,7 @@ void FrameGeneration::Presented (bool new_frame) {
     if (!new_frame || !swap_ctx) return;
     LARGE_INTEGER now;
     QueryPerformanceCounter(&now);
+    presented = now;
     rate_frames++;
     double s = rate_start.QuadPart ? seconds(rate_start, now) : 0;
     if (rate_start.QuadPart && s < 1.0) return;

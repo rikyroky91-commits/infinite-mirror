@@ -213,6 +213,9 @@ std::wstring Options();                        // for "-android"
 namespace nx {
 void Open();
 void Reset();                                  // a new connection
+void NewSession();
+void OnGame();                                 // the console starts on another game
+std::wstring SizeText();                       // "1280 x 720  ·  il gioco disegna 1600 x 900"
 void EverySecond();
 void OnQp(double average);                     // "@@QP": how coarsely the pictures of the last second are coded
 std::wstring QpText();                         // "  ·  qualità alta (QP 22)", "" = unknown

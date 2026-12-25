@@ -2,7 +2,9 @@
 // changing one without touching anything else. The console takes the first line with a key.
 #pragma once
 #include <cmath>
+#include <cstdio>
 #include <string>
+#include <vector>
 
 namespace nxcfg {
 
@@ -53,5 +55,39 @@ inline int Qp(const std::string &ini) {
 // what a fast game needs, in Mbit/s: about 80 at 1080p60 with quantiser 20 (measured by the module's author), half of
 // that at 720p; 6 steps of the quantiser halve or double it
 inline double Mbps(int qp, bool full_hd) { return (full_hd ? 80.0 : 40.0) * std::pow(2.0, (20 - qp) / 6.0); }
+
+// ---- why the console sends 720p, from its settings and from what its log says about the game
+enum Why { UNKNOWN,
+           CAPPED,         // its settings do not allow more
+           HANDHELD,       // the game draws the handheld picture
+           DRAWS_LESS,     // the game draws more than 720p but not 1080p, which the console sends as 720p
+           NO_MEMORY };    // the game draws enough, the console has no room to capture it
+
+// the size after these words in the last line that has them; false = there is none
+inline bool SizeAfter(const std::vector<std::string> &log, const char *words, int &w, int &h) {
+    for (size_t i = log.size(); i-- > 0;) {
+        size_t at = log[i].find(words);
+        if (at != std::string::npos && sscanf(log[i].c_str() + at + std::string(words).size(), "%dx%d", &w, &h) == 2) return true;
+    }
+    return false;
+}
+
+inline bool Says(const std::vector<std::string> &log, const char *words) {
+    for (auto &l : log) if (l.find(words) != std::string::npos) return true;
+    return false;
+}
+
+// w, h: what the game shows, 0 = not known
+inline Why Why720(const std::string &ini, const std::vector<std::string> &log, int &w, int &h) {
+    w = h = 0;
+    if (Get(ini, "max_resolution") == "720") return CAPPED;
+    if (Says(log, "(the handheld picture")) return HANDHELD;
+    if (!Says(log, "(the VIC scales the picture)")) return UNKNOWN;
+    // a game may draw 1600x900 and show only 1280x720 of it: that is its handheld picture
+    if (!SizeAfter(log, "the game presents ", w, h) && !SizeAfter(log, "game swapchain ", w, h)) w = h = 0;
+    if (w && w <= 1280 && h <= 720) return HANDHELD;
+    if (!w && !Says(log, "pipelined")) return UNKNOWN;       // it does that only with pictures bigger than 720p
+    return (w == 1920 && h == 1080) || Get(ini, "scale_to_1080") == "1" ? NO_MEMORY : DRAWS_LESS;
+}
 
 }  // namespace nxcfg
