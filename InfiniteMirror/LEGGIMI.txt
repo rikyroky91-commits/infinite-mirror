@@ -159,7 +159,7 @@ NINTENDO SWITCH (CONSOLE CON ATMOSPHÈRE)
     3. La prima volta l'app chiede di assegnare alla Switch il driver WinUSB, già presente in Windows:
        rispondi Sì e accetta il permesso di amministratore. Se l'hai già fatto con Zadig, NXBeam o il
        programma di Switch Frame Tap non serve. Tieni chiusi gli altri visualizzatori.
-    Provato su una console vera a 720p; a 1080p per ora solo con una console simulata.
+    Provato su una console vera, a 720p e a 1080p.
   - RETE: meglio 5 GHz, o cavo per il PC; funziona anche la modalità diretta (hotspot del PC).
   - Attenzione: usare il firmware modificato online espone al ban di Nintendo. Usalo offline o
     con emuMMC e a tuo rischio.
