@@ -12,7 +12,8 @@
  *   flags: 2 video (H.264 Annex-B access unit), 4 keyframe, 8 audio (S16LE 48 kHz stereo),
  *          8|16 status (why there is no picture), 8|256 log report, 128 "takes a controller".
  *   An empty header (flags 0, size 0) only checks that the viewer reads.
- *   Viewer -> console: "SFTK" asks for a keyframe now.
+ *   Viewer -> console: "SFTK" asks for a keyframe now; "SFTG" (0.7.24 and later) for its settings and log, which
+ *   come as text in pieces of a log report: parts under "===== name =====", height 1 on the last piece.
  *
  * This program is free software; you can redistribute it and/or modify it under the terms of
  * the GNU General Public License as published by the Free Software Foundation; either version 3
@@ -195,6 +196,12 @@ static void nx_request_keyframe(void) {
     g_mutex_unlock(&sock_lock);
 }
 
+static void nx_request_report(void) {
+    g_mutex_lock(&sock_lock);
+    if (cur_sock != IM_BAD_SOCK) im_net_send_full(cur_sock, "SFTG", 4);
+    g_mutex_unlock(&sock_lock);
+}
+
 static void nx_interrupt(void) {
     g_mutex_lock(&sock_lock);
     if (cur_sock != IM_BAD_SOCK) shutdown(cur_sock, 2);
@@ -226,6 +233,30 @@ static void handle_status(const uint8_t *buf, uint32_t n, char *last, size_t las
     im_live_report("@@STATUS %s", line);
 }
 
+/* The console's report, for the GUI: its settings ("@@NXINI key = value"), the last thing its log says about size
+ * and quality ("@@NXLOG text"), then "@@NXEND". The rest stays here. */
+static void handle_report(char *text) {
+    static const char *const about[] = { "nvstream: encoding ", "network rate control", "the game's picture size", "nvstream: content " };
+    char *last[G_N_ELEMENTS(about)] = { NULL };
+    enum { OTHER, SETTINGS, LOG } part = OTHER;
+    for (char *line = text, *next; line; line = next) {
+        next = strchr(line, '\n');
+        if (next) *next++ = 0;
+        sanitize(line);
+        g_strstrip(line);
+        if (!strncmp(line, "===== ", 6)) {
+            part = !strncmp(line + 6, "config.ini", 10) ? SETTINGS :
+                   !strncmp(line + 6, "log ", 4) || !strncmp(line + 6, "lines held", 10) ? LOG : OTHER;
+        } else if (part == SETTINGS && line[0] != '#' && line[0] != ';' && strchr(line, '=')) {
+            im_live_report("@@NXINI %.200s", line);
+        } else if (part == LOG) {
+            for (size_t i = 0; i < G_N_ELEMENTS(about); i++) if (strstr(line, about[i])) last[i] = line;
+        }
+    }
+    for (size_t i = 0; i < G_N_ELEMENTS(about); i++) if (last[i]) im_live_report("@@NXLOG %.300s", last[i]);
+    im_live_report("@@NXEND");
+}
+
 /* Reads packets until the connection ends. false = whoever answered never spoke like a console. */
 static bool session(im_sock_t s, const char *ip) {
     static uint8_t *buf = NULL;
@@ -233,6 +264,7 @@ static bool session(im_sock_t s, const char *ip) {
     bool have_key = false, confirmed = false;
     gint64 connected = now_ns(), last_key_req = connected;
     char last_status[256] = "";
+    GString *report = g_string_new(NULL);
     nx_request_keyframe();
     while (!im_live_stopping()) {
         uint8_t h[32];
@@ -288,7 +320,14 @@ static bool session(im_sock_t s, const char *ip) {
             break;
         }
 
-        if (flags & F_REPORT) continue;
+        if (flags & F_REPORT) {
+            if (report->len < 1024 * 1024) g_string_append_len(report, (const char *) buf, (gssize) n);
+            if (ht == 1) {
+                handle_report(report->str);
+                g_string_truncate(report, 0);
+            }
+            continue;
+        }
         if (flags & F_STATUS) {
             handle_status(buf, n, last_status, sizeof last_status);
             continue;
@@ -318,10 +357,12 @@ static bool session(im_sock_t s, const char *ip) {
         im_live_frame_t f = { buf, n, (int) w, (int) ht, false, -1, age };
         im_live_push_video(&f);
     }
+    g_string_free(report, TRUE);
     return confirmed || im_live_stopping();
 }
 
 static void nx_run(void) {
+    im_live_prepare_video(false);      /* always H.264 */
     while (!im_live_stopping()) {
         uint32_t ip = 0;
         im_sock_t s = find_console(&ip);
@@ -360,7 +401,8 @@ static void nx_run(void) {
 }
 
 void nx_source_run(logger_t *logger, const char *console, const im_live_options_t *options) {
-    static const im_live_source_t source = { "Nintendo Switch", "nx", nx_run, nx_interrupt, nx_request_keyframe };
+    static const im_live_source_t source = { "Nintendo Switch", "nx", nx_run, nx_interrupt, nx_request_keyframe,
+                                             nx_request_report };
     target = console && *console ? console : "auto";
     im_live_run(logger, options, &source);
 }

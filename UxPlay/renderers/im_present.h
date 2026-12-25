@@ -42,6 +42,9 @@ public:
     ~Presenter ();
 
     bool Init (GstD3D12Device *device, int video_w, int video_h, const Options &o);
+    /* What Init() and the first frame spend most of their time on - shaders, the test of RTX - done beforehand and
+     * thrown away: the results stay in memory. From any thread. */
+    static void WarmUp (GstD3D12Device *device, const Options &o);
     void Frame (GstD3D12Frame *frame);
     void SetView (bool keep, float sx, float sy, bool redraw);
     void SetFullscreen (bool on) { window.SetFullscreen(on); }

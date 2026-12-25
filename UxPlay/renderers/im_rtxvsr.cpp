@@ -117,6 +117,8 @@ bool RtxUpscaler::Create (ID3D12Device *dev, int w, int h, int out_w, int out_h)
     return ready = proven = true;
 }
 
+std::atomic<bool> RtxUpscaler::proven{false};
+
 /* The driver accepts the request even when it will not do it (older card, switched off in NVIDIA's settings): enlarge
  * a drawn picture without and with it, and see whether anything changes. */
 bool RtxUpscaler::Works () {

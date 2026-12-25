@@ -13,6 +13,7 @@ gboolean im_presenter_register (void) { return FALSE; }
 #else
 
 #include "im_present.h"
+#include <thread>
 
 GST_DEBUG_CATEGORY_STATIC (im_sink_debug);
 #define GST_CAT_DEFAULT im_sink_debug
@@ -22,6 +23,7 @@ typedef struct _ImSink {
     GstD3D12Device *device;
     GstVideoInfo info;
     Presenter *presenter;
+    std::thread *warm_up;
     GMutex lock;
     gboolean fullscreen, keep_aspect, redraw, frame_generation, upscaling, rtx, neural_rendering;
     gfloat scale_x, scale_y, neural_intensity;
@@ -122,17 +124,43 @@ static gboolean im_sink_query (GstBaseSink *sink, GstQuery *query) {
     return GST_BASE_SINK_CLASS(im_sink_parent_class)->query(sink, query);
 }
 
+static Presenter::Options options (ImSink *self) {
+    Presenter::Options o;
+    o.frame_generation = self->frame_generation;
+    o.upscaling = self->upscaling;
+    o.rtx = self->rtx;
+    o.neural_rendering = self->neural_rendering;
+    o.neural_intensity = self->neural_intensity;
+    o.fullscreen = self->fullscreen;
+    o.show_at_once = !gst_base_sink_get_sync(GST_BASE_SINK(self));
+    return o;
+}
+
 static gboolean im_sink_start (GstBaseSink *sink) {
     ImSink *self = IM_SINK(sink);
     if (!gst_d3d12_ensure_element_data(GST_ELEMENT(sink), -1, &self->device)) {
         GST_ELEMENT_ERROR(sink, RESOURCE, NOT_FOUND, ("No Direct3D 12 device"), (NULL));
         return FALSE;
     }
+    /* before the first frame there is time (the Switch or the phone is still being looked for) */
+    g_mutex_lock(&self->lock);
+    Presenter::Options o = options(self);
+    g_mutex_unlock(&self->lock);
+    GstD3D12Device *device = (GstD3D12Device *) gst_object_ref(self->device);
+    self->warm_up = new std::thread([device, o] {
+        Presenter::WarmUp(device, o);
+        gst_object_unref(device);
+    });
     return TRUE;
 }
 
 static gboolean im_sink_stop (GstBaseSink *sink) {
     ImSink *self = IM_SINK(sink);
+    if (self->warm_up) {
+        self->warm_up->join();
+        delete self->warm_up;
+        self->warm_up = NULL;
+    }
     g_mutex_lock(&self->lock);
     Presenter *p = self->presenter;
     self->presenter = NULL;
@@ -147,14 +175,7 @@ static gboolean im_sink_set_caps (GstBaseSink *sink, GstCaps *caps) {
     if (!gst_video_info_from_caps(&self->info, caps)) return FALSE;
     g_mutex_lock(&self->lock);
     bool need = self->presenter == NULL;
-    Presenter::Options o;
-    o.frame_generation = self->frame_generation;
-    o.upscaling = self->upscaling;
-    o.rtx = self->rtx;
-    o.neural_rendering = self->neural_rendering;
-    o.neural_intensity = self->neural_intensity;
-    o.fullscreen = self->fullscreen;
-    o.show_at_once = !gst_base_sink_get_sync(sink);
+    Presenter::Options o = options(self);
     g_mutex_unlock(&self->lock);
     if (!need) return TRUE;
     Presenter *p = new Presenter(GST_ELEMENT(sink));

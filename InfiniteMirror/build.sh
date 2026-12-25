@@ -4,7 +4,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 UXPLAY_BUILD=../UxPlay/build
-DIST=dist/InfiniteMirror
+DIST=${DIST:-dist/InfiniteMirror}      # it is deleted and made again: not one that is running
 PLUGINS="coreelements app videoparsersbad d3d11 d3d12 libav playback typefindfunctions
          videoconvertscale videofilter audioconvert audioresample volume autodetect
          wasapi wasapi2 directsound jpeg level audioparsers imagefreeze"
@@ -23,13 +23,16 @@ ninja -C "$UXPLAY_BUILD"
 echo "== build GUI"
 mkdir -p obj
 windres --use-temp-file src/app.rc -O coff -o obj/app.res
-SRC="main ui settings receiver reports overlay network hotspot firewall android dlss util"
+SRC="main ui settings receiver reports overlay network hotspot firewall android dlss switch util"
 for f in $SRC; do
     g++ -O2 -std=c++17 -Wall -Wextra -Wno-missing-field-initializers -Wno-cast-function-type -municode -c "src/$f.cpp" -o "obj/$f.o" &
 done
 for job in $(jobs -p); do wait "$job"; done
 g++ -municode -mwindows -static -static-libgcc -static-libstdc++ $(printf 'obj/%s.o ' $SRC) obj/app.res -o obj/InfiniteMirror.exe \
     -lcomctl32 -lshell32 -lole32 -loleaut32 -luuid -lws2_32 -liphlpapi -lwlanapi -ldxgi -lcomdlg32 -lversion -lwintrust -lcrypt32
+
+g++ -std=c++17 -Wall -Wextra tests/test_nx_config.cpp -static -o obj/test_nx_config.exe
+obj/test_nx_config.exe
 
 echo "== assemble $DIST"
 rm -rf "$DIST"

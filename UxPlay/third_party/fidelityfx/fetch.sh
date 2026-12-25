@@ -5,7 +5,7 @@ cd "$(dirname "$0")"
 mkdir -p bin
 base=https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/v2.4.0/Kits/FidelityFX/signedbin
 for f in amd_fidelityfx_loader_dx12.dll amd_fidelityfx_framegeneration_dx12.dll; do
-  [ -f "bin/$f" ] || curl -fsSL -o "bin/$f" "$base/$f"
+  [ -f "bin/$f" ] || curl -fsSL --retry 5 --retry-delay 3 --retry-all-errors -o "bin/$f" "$base/$f"
 done
 sha256sum -c <<'EOF'
 e2191d3c0828be45eb8affd4e3ec0378f2293adc345b772a7170edcf3b021ecb  bin/amd_fidelityfx_loader_dx12.dll

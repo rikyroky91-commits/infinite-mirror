@@ -36,6 +36,7 @@ typedef struct {
     void (*run)(void);                /* reads the device until im_live_stopping(); own thread */
     void (*interrupt)(void);          /* wakes run() up when it is blocked on the device */
     void (*request_keyframe)(void);   /* may be NULL */
+    void (*request_report)(void);     /* may be NULL: the device's own settings and log */
 } im_live_source_t;
 
 /* Runs until the video window is closed or im_live_quit(). The video renderer must already be
@@ -46,6 +47,7 @@ void im_live_run(logger_t *logger, const im_live_options_t *options, const im_li
 void im_live_quit(void);
 bool im_live_quit_requested(void);
 void im_live_request_keyframe(void);
+void im_live_request_report(void);
 
 /* ---- for the sources */
 bool im_live_stopping(void);
@@ -64,6 +66,9 @@ typedef struct {
     int64_t capture_us;        /* device clock when the picture was captured, -1 = unknown */
     uint32_t age_us;           /* capture -> sent, measured by the device; 0 = unknown */
 } im_live_frame_t;
+/* Gets decoder and window going before the first picture, when the codec is known: until they are, a device that
+ * is already sending finds nobody reading. Not needed for im_live_push_video(). */
+void im_live_prepare_video(bool h265);
 void im_live_push_video(const im_live_frame_t *frame);
 /* S16LE, 48 kHz, stereo */
 void im_live_push_audio(const uint8_t *data, uint32_t len);

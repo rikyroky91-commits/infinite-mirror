@@ -21,6 +21,14 @@ std::string Narrow(const std::wstring &w) {
     return s;
 }
 
+std::wstring Format(const wchar_t *f, ...) {
+    wchar_t b[512];
+    va_list a;
+    va_start(a, f);
+    vswprintf(b, 512, f, a);
+    va_end(a);
+    return b;
+}
 std::wstring GetText(int id) {
     HWND h = GetDlgItem(hMain, id);
     int n = GetWindowTextLengthW(h);

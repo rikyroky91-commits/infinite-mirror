@@ -52,11 +52,13 @@ Misure su RTX 3080 Ti, con scene di prova sintetiche (PSNR rispetto all'immagine
 | AMD FSR 1 | 25,7 dB | 0,4 ms |
 | **RTX Video Super Resolution** | **27,6 dB** | circa 1,3 ms |
 
-| Fotogramma generato, 1080p | Movimento veloce | Movimento lento | Tempo a 4K |
-|---|---|---|---|
-| Media dei due fotogrammi | 16,9 dB | 20,3 dB | – |
-| AMD FSR 3 da solo | 18,3 dB | 22,6 dB | 3,9 ms |
-| **Infinite Mirror (flusso ottico)** | **27,0 dB** | **33,9 dB** | **1,9 ms** |
+| Fotogramma generato, 1080p | Movimento veloce | Movimento lento | Corsa in prospettiva | Tempo a 4K |
+|---|---|---|---|---|
+| Media dei due fotogrammi | 16,9 dB | 20,3 dB | 23,9 dB | – |
+| AMD FSR 3 da solo | 18,3 dB | 22,6 dB | 24,7 dB | 3,9 ms |
+| **Infinite Mirror (flusso ottico)** | **27,0 dB** | **33,9 dB** | **28,9 dB** | **1,9 ms** |
+
+Un video 1080p60 a 190 Mbit/s con RTX a 4K e frame generation insieme va a 59 → 118 FPS, con al massimo un fotogramma perso al secondo. Se un gioco sul PC occupa già la scheda video, questi numeri scendono.
 
 ### 🤖 Android, e DeX senza fili
 - Scegli **Sorgente → Android / Samsung DeX**. Con il cavo USB basta il debug USB; **senza cavo** si abbina una volta sola con il codice a 6 cifre del *Debug wireless* (pulsante **Telefoni…**). Sul telefono non si installa niente.
@@ -73,7 +75,9 @@ Misure su RTX 3080 Ti, con scene di prova sintetiche (PSNR rispetto all'immagine
 - Riceve lo stream di **[Switch Frame Tap](https://github.com/TomasUribe/switch-frame-tap)** (protocollo SFTR v2, compatibile anche con **NXBeam**): H.264 fino a 1080p60 più audio 48 kHz, con le modalità Ultra / Sincronizzata / Fluida.
 - Si riconnette da sola, segue i cambi di risoluzione (dock ↔ portatile) e chiede subito un fotogramma chiave per partire in circa un secondo.
 - Nel pannello Stato la riga **Switch** mostra il ritardo console→PC.
-- **1080p in portatile**: con [ReverseNX-RT](https://github.com/masagrator/ReverseNX-RT) imposti *Docked* una volta per gioco nell'overlay e salvi; da lì parte sempre a 1080p. L'app ti avvisa quando riceve 720p.
+- **Qualità vera, non solo bitrate**: l'app legge da ogni fotogramma quanto è compresso (**QP**, più basso è meglio) e lo mostra. Il modulo lavora a QP fisso e **lo alza da solo quando la rete non regge**: se succede, il registro lo dice.
+- **Qualità e 1080p…**: il pulsante legge le impostazioni della console (Switch Frame Tap 0.7.24 o successivo), spiega **perché il video è a 720p** e scrive sulla scheda SD il QP scelto (da 10 a 40: è il "bitrate manuale"), il massimo di 1080p e `scale_to_1080`.
+- **1080p**: nel dock è automatico per i giochi che disegnano a 1080p. Quelli che si fermano prima (per esempio a 1600x900) arrivano a 720p finché non accendi *Scale other docked sizes up to 1080p* in Switch Frame Tap → Picture. In portatile serve [ReverseNX-RT](https://github.com/masagrator/ReverseNX-RT) su *Docked*, poi va riavviato il gioco.
 
 ### 🖥️ Comodità
 - **F11** / doppio clic / Alt+Invio: schermo intero. **Esc**: esci.
@@ -101,7 +105,8 @@ I valori dipendono da iPhone, rete e PC: l'app li mostra per la tua configurazio
 - **Il bitrate lo sceglie l'iPhone.** Nessun ricevitore AirPlay può imporlo: Infinite Mirror ti mostra quello reale.
 - **L'HDR dipende dall'iPhone.** Nella duplicazione dello schermo l'iPhone di solito invia SDR verso ricevitori che non sono Apple TV: il percorso a 10 bit è pronto, e la riga *HDR* ti dice cosa arriva.
 - **Il collegamento peer-to-peer di Apple (AWDL) esiste solo sui dispositivi Apple.** La modalità diretta usa l'hotspot di Windows, che è l'equivalente più vicino.
-- **Switch: niente USB per ora, massimo 1080p e solo SDR.** Lo decide la console. L'USB è previsto in una versione successiva.
+- **Switch: niente USB per ora, massimo 1080p, solo H.264 e SDR.** Lo decide il modulo sulla console, che non accetta dal PC né un altro codec né un altro bitrate: per questo la qualità si cambia nel suo file. L'USB è previsto in una versione successiva.
+- **Nessun upscaling recupera un video troppo compresso.** Prima viene la qualità alla sorgente (QP basso, 1080p, rete buona), poi RTX o FSR. DLSS 5 su un video compresso può anche peggiorare.
 - **La frame generation aggiunge ritardo**: circa un fotogramma reale (≈33 ms a 30 FPS). Rende il movimento più fluido, ma non più reattivo. I fotogrammi generati possono mostrare piccoli difetti nei movimenti rapidi.
 - **DLSS 5 è fatto per i giochi, non per i video**, e ufficialmente solo per le RTX 50. Su altre schede servono file modificati da altri: eseguono codice sul tuo PC e Infinite Mirror non può controllarli. Il motore è stato verificato con un file di prova, non con quelli che circolano in rete.
 - **DeX completo senza fili chiede Android 17.** Con One UI 7 o precedenti la strada è lo *Schermo wireless* di Windows (Miracast), con DeX avviato dal telefono.
@@ -152,7 +157,7 @@ UxPlay/                     nucleo: UxPlay 1.74 (AirPlay) con le modifiche di In
   tests/                      test automatici, Switch simulata, file DLSS 5 finto
 ```
 
-L'elenco completo delle modifiche a UxPlay è in `InfiniteMirror/uxplay-modifiche.diff`. Test: `ninja -C UxPlay/build im_tests && ctest --test-dir UxPlay/build`.
+L'elenco completo delle modifiche a UxPlay è in `InfiniteMirror/uxplay-modifiche.diff`. Test: `ninja -C UxPlay/build im_tests && ctest --test-dir UxPlay/build`; `build.sh` esegue anche quelli in `InfiniteMirror/tests`.
 
 L'app avvia il nucleo come processo separato e dialoga con lui tramite righe di testo:
 - **dal nucleo all'app:** statistiche, formato del video, tasti premuti nella finestra video;

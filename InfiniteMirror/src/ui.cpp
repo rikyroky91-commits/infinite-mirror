@@ -79,15 +79,15 @@ static void ApplySourceUi() {
     HotspotSourceChanged();
     SetText(CTL_LBL_NAME, nx ? L"IP della Switch" : droid ? L"Telefono" : L"Nome sull'iPhone");
     for (int id : { CTL_NAME, CTL_PIN_CHECK, CTL_PIN }) Show(id, ios);
-    for (int id : { CTL_NXIP, CTL_NX_HINT }) Show(id, nx);
+    for (int id : { CTL_NXIP, CTL_NX_HINT, CTL_NX_QUALITY }) Show(id, nx);
     for (int id : { CTL_PHONE, CTL_PHONES, CTL_LBL_MODE, CTL_ANDROID_MODE }) Show(id, droid);
     SetText(CTL_LBL_GAP, nx ? L"Switch" : droid ? L"Android→PC" : L"iPhone→PC");
-    SetText(CTL_BITRATE_NOTE, nx ? L"Bitrate e qualità li decide la Switch (impostazioni di Switch Frame Tap): qui vedi quelli reali."
+    SetText(CTL_BITRATE_NOTE, nx ? L"Qui vedi bitrate e qualità reali. Li decide la console: si cambiano con il pulsante Qualità e 1080p…"
                             : droid ? L"Bitrate scelto in base a risoluzione e FPS. Con lo schermo fermo Android non invia niente."
                                     : L"Il bitrate lo decide l'iPhone (in base a risoluzione, FPS e rete): qui vedi quello reale.");
     std::wstring help = nx ?
         L"Sulla Switch: Switch Frame Tap (o NXBeam) con Connessione: Rete, stessa rete del PC o modalità diretta. "
-        L"Avvia un gioco. 1080p: console nel dock, oppure ReverseNX-RT → Docked." : droid ?
+        L"Avvia un gioco. Immagine a 720p o sgranata: pulsante Qualità e 1080p…" : droid ?
         L"La prima volta: pulsante Telefoni…, per il cavo USB o per abbinare il telefono senza cavo. "
         L"\"Desktop wireless\" apre DeX su uno schermo a parte: il telefono resta libero." :
         L"Sull'iPhone: Centro di Controllo → Duplica schermo → scegli il nome. Stessa rete o modalità diretta. "
@@ -207,7 +207,8 @@ void BuildUi() {
     Box(L"Richiedi PIN", L + 12, 92, 110, CTL_PIN_CHECK);
     Make(L"EDIT", g.pin.c_str(), ES_NUMBER | WS_TABSTOP, F, 90, 60, 24, CTL_PIN, WS_EX_CLIENTEDGE);
     SendDlgItemMessageW(hMain, CTL_PIN, EM_LIMITTEXT, 4, 0);
-    Make(L"STATIC", L"Sulla console: Atmosphère + Switch Frame Tap o NXBeam.", SS_LEFT, L + 12, 94, 345, 20, CTL_NX_HINT);
+    Make(L"STATIC", L"Sulla console: Atmosphère, con Switch Frame Tap o NXBeam.", SS_LEFT, L + 12, 86, 196, 34, CTL_NX_HINT);
+    Button(L"Qualità e 1080p…", F + 90, 88, 140, 28, CTL_NX_QUALITY);
     Label(L"Cosa mostrare", L + 12, 92, 110, CTL_LBL_MODE);
     Combo(CTL_ANDROID_MODE, F, 90, 230, { L"Lo schermo del telefono", L"Desktop wireless (DeX)" });
     Box(L"Audio sul PC", L + 12, 122, 110, CTL_AUDIO);
@@ -287,6 +288,7 @@ static void OnCommand(int id, int code) {
     case CTL_HOTSPOT: ToggleHotspot(); return;
     case CTL_DLSS: dlss::Open(); return;
     case CTL_PHONES: android::Open(); return;
+    case CTL_NX_QUALITY: nx::Open(); return;
     case CTL_FULLSCREEN:
         if (running) {
             Check(CTL_FULLSCREEN, !Checked(CTL_FULLSCREEN));  // undo the auto-check: it's a live toggle now

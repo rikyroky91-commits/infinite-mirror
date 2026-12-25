@@ -17,6 +17,7 @@
 #define IM_RTXVSR_H
 
 #include "im_d3d12.h"
+#include <atomic>
 #include <d3d11_4.h>
 
 class RtxUpscaler {
@@ -36,7 +37,8 @@ public:
 
 private:
     int in_w = 0, in_h = 0, W = 0, H = 0;
-    bool ready = false, proven = false;
+    bool ready = false;
+    static std::atomic<bool> proven;           /* once is enough for the whole program */
     ComPtr<ID3D11Device5> dev11;
     ComPtr<ID3D11DeviceContext4> context;
     ComPtr<ID3D11VideoDevice> video;

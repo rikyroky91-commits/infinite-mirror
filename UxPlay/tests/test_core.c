@@ -150,6 +150,53 @@ static void test_sps(void) {
     CHECK(h264_fix_access_unit(p_frame, &len, &old) == p_frame && len == sizeof p_frame);
 }
 
+/* ---- H.264 quantiser: headers as the Switch's encoder writes them (POC type 0, CABAC) */
+
+static size_t slice(uint8_t *au, bool idr, int32_t delta) {
+    writer_t w;
+    memset(&w, 0, sizeof w);
+    put(&w, 1, 32); put(&w, idr ? 0x65 : 0x41, 8);
+    ue(&w, 0); ue(&w, idr ? 7 : 5); ue(&w, 0); put(&w, 3, 4);       /* first block, I or P, PPS, frame_num */
+    if (idr) ue(&w, 1);
+    put(&w, 6, 4);                                                    /* POC */
+    if (!idr) { put(&w, 0, 1); put(&w, 0, 1); }                       /* references as they are */
+    put(&w, 0, idr ? 2 : 1);
+    if (!idr) ue(&w, 0);                                              /* cabac_init_idc */
+    ue(&w, delta > 0 ? (uint32_t) (2 * delta - 1) : (uint32_t) (-2 * delta));
+    put(&w, 1, 1);
+    memcpy(au, w.b, (w.p + 7) / 8 + 4);
+    return (w.p + 7) / 8 + 4;
+}
+
+static void test_qp(void) {
+    uint8_t au[256];
+    writer_t w;
+    size_t n = slice(au, false, 0);
+    CHECK(h264_picture_qp(au, (uint32_t) n) == -1);                   /* nothing known yet */
+    memset(&w, 0, sizeof w);
+    put(&w, 1, 32); put(&w, 0x67, 8); put(&w, 100, 8); put(&w, 0, 8); put(&w, 32, 8);
+    ue(&w, 0); ue(&w, 1); ue(&w, 0); ue(&w, 0); put(&w, 0, 1); put(&w, 0, 1);       /* id, 4:2:0, 8 bit, no matrices */
+    ue(&w, 0); ue(&w, 0); ue(&w, 0); ue(&w, 1); put(&w, 0, 1);        /* 4 bits of frame_num, POC type 0, 4 bits */
+    ue(&w, 79); ue(&w, 44); put(&w, 1, 1); put(&w, 1, 1); put(&w, 0, 1); put(&w, 0, 1); put(&w, 1, 1);
+    size_t m = (w.p + 7) / 8;
+    memcpy(au, w.b, m);
+    memset(&w, 0, sizeof w);
+    put(&w, 1, 32); put(&w, 0x68, 8);
+    ue(&w, 0); ue(&w, 0); put(&w, 1, 1); put(&w, 0, 1); ue(&w, 0); ue(&w, 0); ue(&w, 0); put(&w, 0, 3);
+    ue(&w, 0); ue(&w, 0); ue(&w, 0); put(&w, 4, 3); put(&w, 1, 1);    /* quantiser 26 */
+    memcpy(au + m, w.b, (w.p + 7) / 8);
+    m += (w.p + 7) / 8;
+    n = m + slice(au + m, true, -6);
+    CHECK(h264_picture_qp(au, (uint32_t) n) == 20);
+    n = slice(au, false, 18);
+    CHECK(h264_picture_qp(au, (uint32_t) n) == 44);
+    n = slice(au, false, -4);
+    CHECK(h264_picture_qp(au, (uint32_t) n) == 22);
+    n = slice(au, false, 40);
+    CHECK(h264_picture_qp(au, (uint32_t) n) == -1);                   /* impossible: damaged */
+    for (uint32_t cut = 0; cut < 7; cut++) CHECK(h264_picture_qp(au, cut) == -1);
+}
+
 /* ---- clock recovery */
 
 static void test_clock(void) {
@@ -294,6 +341,7 @@ int main(void) {
     test_scrcpy_headers();
     test_scrcpy_keys();
     test_sps();
+    test_qp();
     test_clock();
     test_hid();
 #ifdef _WIN32

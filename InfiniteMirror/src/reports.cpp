@@ -1,7 +1,7 @@
 // Infinite Mirror - what the receiver says. Lines that start with "@@" are for this program, the rest goes to the log.
-//   all sources    @@STATS, @@SOURCE <caps>, @@DISPLAY <caps>, @@CLIENT <ok|denied>|<name>|<model>, @@DISCONNECTED,
+//   all sources    @@STATS, @@QP <average> <worst>, @@SOURCE <caps>, @@DISPLAY <caps>, @@CLIENT <ok|denied>|<name>|<model>, @@DISCONNECTED,
 //                  @@STATUS <n>|<title>|<detail> (why there is no picture; empty title = it is back), @@KEY DoubleClick
-//   Switch         @@NXSEARCH <what>, @@NXFOUND <ip>
+//   Switch         @@NXSEARCH <what>, @@NXFOUND <ip>, @@NXINI <setting>, @@NXLOG <line>, @@NXEND
 //   Android        @@ANDROID searching | serial=.. sdk=.. dex=0|1
 //   video window   @@UPSCALE, @@FG, @@FGRATE, @@NR, @@INPUT captured|released
 //   iPhone input   @@HID waiting|connected|off|unavailable <why>
@@ -11,14 +11,15 @@
 
 Live live;
 std::wstring gUpState, gFgState, gNrState;
+static std::string lastSource;                 // what the last @@SOURCE said: a device that comes back with the same picture gets no new one
 static std::vector<double> recentNetMins;      // per-second best delay on the way here, last ~30 s
-static bool hint720 = false;                   // the "720p -> how to get 1080p" tip was shown this session
 
 // the state a new receiver starts with
 void NewSession() {
     live = Live();
     recentNetMins.clear();
-    hint720 = false;
+    lastSource.clear();
+    nx::Reset();
     const wchar_t *no = L"non disponibile (decodifica/HDR)";
     gUpState = !OwnSink() ? no : g.upscale ? L"acceso" : L"spento";
     gFgState = !OwnSink() ? no : g.framegen ? L"accesa" : L"spenta";
@@ -68,15 +69,6 @@ static bool IsHdrColorimetry(const std::string &c) {
     return false;
 }
 
-static std::wstring Format(const wchar_t *f, ...) {
-    wchar_t b[512];
-    va_list a;
-    va_start(a, f);
-    vswprintf(b, 512, f, a);
-    va_end(a);
-    return b;
-}
-
 // ------------------------------------------------------------------ statistics, once a second
 // Best delay on the way here in the last ~30 s = the normal one; anything well above it is a frame that got stuck
 // (Wi-Fi or device side).
@@ -96,7 +88,10 @@ static std::wstring NetworkDelay(double netmin, double netmax) {
     return Format(L"picco +%.0f ms%ls", extra, warn);
 }
 
+static void OnSource(const std::string &caps);
+
 static void OnStats(const std::string &line) {
+    if (!live.videoH && !lastSource.empty()) OnSource(std::string(lastSource));
     LogRaw(line);  // raw numbers for diagnosis
     double kbps = 0, fps = 0, gap = 0, netmin = -1, netmax = -1;
     unsigned dropped = 0;
@@ -106,7 +101,9 @@ static void OnStats(const std::string &line) {
            &kbps, &fps, codec, &gap, &dropped, &netmin, &netmax, &pc);
     const bool ultra = g.latency == LAT_ULTRA;
     const bool starting = ++live.seconds <= 2;  // the first pictures wait for window and decoder: normal
-    SetText(CTL_ST_BITRATE, Format(L"%.1f Mbit/s", kbps / 1000.0));
+    const std::wstring quality = nx::QpText();
+    SetText(CTL_ST_BITRATE, Format(L"%.1f Mbit/s", kbps / 1000.0) + quality);
+    if (IsSwitch()) nx::EverySecond();
     // a still Android screen sends nothing at all: that is not a problem
     std::wstring fpsText = fps < 0.5 ? (IsAndroid() ? L"0 (schermo fermo)" : L"0")
                          : live.fgActive && live.fgOut > fps ? Format(L"%.0f → %d (generati)", fps, live.fgOut)
@@ -133,19 +130,20 @@ static void OnStats(const std::string &line) {
     SetText(CTL_ST_CODEC, Widen(codec));
     SetText(CTL_ST_STATE, L"In trasmissione");
     SetOsdStats(Format(L"FPS            %ls\n"
-                       L"Bitrate        %.1f Mbit/s\n"
+                       L"Bitrate        %.1f Mbit/s%ls\n"
                        L"Video          %ls  %dx%d\n"
                        L"%ls%ls\n"
                        L"Ritardo PC     %ls\n"
                        L"Scartati       %ls\n"
                        L"Adattamento    %ls",
-                       fpsText.c_str(), kbps / 1000.0, Widen(codec).c_str(), live.videoW, live.videoH,
+                       fpsText.c_str(), kbps / 1000.0, quality.c_str(), Widen(codec).c_str(), live.videoW, live.videoH,
                        IsSwitch() ? L"Switch         " : IsAndroid() ? L"Android→PC     " : L"iPhone→PC      ", osdNet.c_str(),
                        osdPc.c_str(), ultra ? (std::to_wstring(dropped) + L"/s").c_str() : L"—", kAspectNames[g.aspect]));
 }
 
 // ------------------------------------------------------------------ the stream
 static void OnSource(const std::string &caps) {
+    lastSource = caps;
     std::string w = CapsField(caps, "width"), h = CapsField(caps, "height");
     if (!w.empty()) {
         SetText(CTL_ST_RES, Widen(w + " x " + h));
@@ -160,13 +158,6 @@ static void OnSource(const std::string &caps) {
     else if (IsHdrColorimetry(col)) SetText(CTL_ST_HDR, L"SÌ — inviato dall'iPhone (" + Widen(col) + L")");
     else SetText(CTL_ST_HDR, L"No — l'iPhone invia SDR" + (col.empty() ? std::wstring() : L" (" + Widen(col) + L")"));
     AppendLog(L"[stream] " + Widen(caps.substr(0, caps.find(", codec_data"))));
-    // handheld picture: tell once how to get the docked 1080p one
-    if (IsSwitch() && live.videoH > 0 && live.videoH <= 720 && !hint720) {
-        hint720 = true;
-        AppendLog(L"[Switch] 720p: il gioco disegna l'immagine della modalità portatile. Per il 1080p metti la console "
-                  L"nel dock (via rete), oppure in portatile apri l'overlay (Ultrahand/Tesla) → ReverseNX-RT o "
-                  L"Switch Frame Tap → Docked e salva: da quel momento il gioco parte sempre in 1080p.");
-    }
 }
 
 static void OnStatus(const std::string &rest) {
@@ -217,6 +208,7 @@ static void OnDisconnected() {
     live = Live();
     live.hidConnected = hid;
     recentNetMins.clear();
+    nx::Reset();
     ResetStatus(WaitingText());
     SetOsdStats(L"");
     UpdateOsd();
@@ -345,6 +337,10 @@ void HandleLine(const std::string &line) {
         AppendLog(L"[Switch] collegata a " + Widen(r));
         if (g.nxLast != Widen(r)) { g.nxLast = Widen(r); SaveSettings(); }  // tried first next time
     }
+    else if ((r = After(line, "@@QP "))) { nx::OnQp(atof(r)); LogRaw(line); }
+    else if ((r = After(line, "@@NXINI "))) { nx::OnReport(r, nullptr); LogRaw(line); }
+    else if ((r = After(line, "@@NXLOG "))) { nx::OnReport(nullptr, r); LogRaw(line); }
+    else if (line == "@@NXEND") nx::OnReport(nullptr, nullptr);
     else if ((r = After(line, "@@ANDROID "))) OnAndroid(r);
     else if ((r = After(line, "@@FGRATE "))) { int in = 0; sscanf(r, "%d %d", &in, &live.fgOut); }
     else if ((r = After(line, "@@FG "))) OnFrameGen(r);

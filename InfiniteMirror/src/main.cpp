@@ -92,8 +92,12 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int show) {
         return SUCCEEDED(hr) ? 0 : (int)hr;
     }
 
-    // one instance only: a second launch brings the existing window to the front
-    HANDLE single = CreateMutexW(nullptr, TRUE, L"InfiniteMirror-single-instance");
+    // one instance only: a second launch brings the existing window to the front. A copy with a data folder of its
+    // own is another program.
+    std::wstring only = L"InfiniteMirror-single-instance";
+    if (GetEnvironmentVariableW(L"INFINITE_MIRROR_DATA", nullptr, 0) > 1)
+        for (wchar_t c : dataDir) only += c == L'\\' ? L'/' : (wchar_t)towlower(c);
+    HANDLE single = CreateMutexW(nullptr, TRUE, only.c_str());
     if (single && GetLastError() == ERROR_ALREADY_EXISTS) {
         HWND other = FindWindowW(L"InfiniteMirrorWindow", nullptr);
         if (other) { ShowWindow(other, SW_RESTORE); SetForegroundWindow(other); }

@@ -6,6 +6,7 @@
 //   overlay.cpp    video window: fit, statistics, shortcuts
 //   network.cpp    Wi-Fi / cable diagnostics          hotspot.cpp   direct mode      firewall.cpp
 //   android.cpp    choosing and pairing phones        dlss.cpp      DLSS 5 file and test
+//   switch.cpp     picture quality of the Switch
 //
 // Everything runs on the main window's thread; other threads only post messages (WM_APP_*) to it.
 #pragma once
@@ -35,7 +36,8 @@ enum {
     CTL_ASPECT, CTL_OSD, CTL_HOTSPOT,
     CTL_SOURCE, CTL_NXIP, CTL_LBL_NAME, CTL_NX_HINT, CTL_LBL_GAP, CTL_BITRATE_NOTE, CTL_HELP,
     CTL_UPSCALE, CTL_FRAMEGEN, CTL_NEURAL, CTL_DLSS,
-    CTL_INPUT, CTL_PHONE, CTL_PHONES, CTL_LBL_MODE, CTL_ANDROID_MODE
+    CTL_INPUT, CTL_PHONE, CTL_PHONES, CTL_LBL_MODE, CTL_ANDROID_MODE,
+    CTL_NX_QUALITY
 };
 enum {
     WM_APP_LINE = WM_APP + 1,      // lp = new std::string: one line from the receiver
@@ -98,6 +100,7 @@ inline bool IsAndroid() { return g.source == SRC_ANDROID; }
 std::wstring Widen(const std::string &s);
 std::string Narrow(const std::wstring &w);
 std::wstring Trim(const std::wstring &s);
+std::wstring Format(const wchar_t *f, ...);    // up to 511 characters
 std::wstring GetText(int id);
 void SetText(int id, const std::wstring &s);
 bool Checked(int id);
@@ -201,6 +204,16 @@ namespace android {
 void Open();
 std::wstring Adb();                            // full path of adb.exe, "" if missing
 std::wstring Options();                        // for "-android"
+}
+
+// ---- switch.cpp
+namespace nx {
+void Open();
+void Reset();                                  // a new connection
+void EverySecond();
+void OnQp(double average);                     // "@@QP": how coarsely the pictures of the last second are coded
+std::wstring QpText();                         // "  ·  qualità alta (QP 22)", "" = unknown
+void OnReport(const char *setting, const char *logLine);  // "@@NXINI", "@@NXLOG"; both null = the end
 }
 
 // ---- dlss.cpp

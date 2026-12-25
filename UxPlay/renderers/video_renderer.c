@@ -336,6 +336,33 @@ static void report_pad_caps (GObject *object, GParamSpec *pspec, gpointer user_d
     gst_caps_unref(caps);
 }
 
+/* A stream may name the matrix of its colours but not their range, primaries or curve (some phones). What it leaves out
+ * is what everybody means by video - limited range, BT.709 - but the Direct3D 12 decoder took it for full range: a
+ * washed-out picture. */
+static GstPadProbeReturn complete_colorimetry (GstPad *pad, GstPadProbeInfo *info, gpointer user_data) {
+    GstEvent *event = GST_PAD_PROBE_INFO_EVENT(info);
+    if (GST_EVENT_TYPE(event) != GST_EVENT_CAPS) return GST_PAD_PROBE_OK;
+    GstCaps *caps = NULL;
+    gst_event_parse_caps(event, &caps);
+    const gchar *text = gst_structure_get_string(gst_caps_get_structure(caps, 0), "colorimetry");
+    GstVideoColorimetry c;
+    if (!text || !gst_video_colorimetry_from_string(&c, text)) return GST_PAD_PROBE_OK;
+    if (c.range != GST_VIDEO_COLOR_RANGE_UNKNOWN && c.primaries != GST_VIDEO_COLOR_PRIMARIES_UNKNOWN &&
+        c.transfer != GST_VIDEO_TRANSFER_UNKNOWN) return GST_PAD_PROBE_OK;
+    if (c.range == GST_VIDEO_COLOR_RANGE_UNKNOWN) c.range = GST_VIDEO_COLOR_RANGE_16_235;
+    if (c.primaries == GST_VIDEO_COLOR_PRIMARIES_UNKNOWN) c.primaries = GST_VIDEO_COLOR_PRIMARIES_BT709;
+    if (c.transfer == GST_VIDEO_TRANSFER_UNKNOWN) c.transfer = GST_VIDEO_TRANSFER_BT709;
+    gchar *full = gst_video_colorimetry_to_string(&c);
+    if (!full) return GST_PAD_PROBE_OK;
+    caps = gst_caps_copy(caps);
+    gst_caps_set_simple(caps, "colorimetry", G_TYPE_STRING, full, NULL);
+    g_free(full);
+    GST_PAD_PROBE_INFO_DATA(info) = gst_event_new_caps(caps);
+    gst_caps_unref(caps);
+    gst_event_unref(event);
+    return GST_PAD_PROBE_OK;
+}
+
 static void attach_caps_reporter (GstElement *pipeline) {
     GstIterator *it = gst_bin_iterate_recurse(GST_BIN(pipeline));
     GValue item = G_VALUE_INIT;
@@ -360,6 +387,7 @@ static void attach_caps_reporter (GstElement *pipeline) {
             /* what the iPhone actually sends: codec, profile (main-10 = 10 bit), size, colorimetry */
             pad = gst_element_get_static_pad(element, "src");
             tag = "SOURCE";
+            if (pad) gst_pad_add_probe(pad, GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM, complete_colorimetry, NULL, NULL);
         } else if (GST_OBJECT_FLAG_IS_SET(element, GST_ELEMENT_FLAG_SINK)) {
             /* what reaches the screen */
             pad = gst_element_get_static_pad(element, "sink");

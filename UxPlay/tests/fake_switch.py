@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Infinite Mirror - pretends to be a Switch running Switch Frame Tap (SFTR v2, port 9950).
 
-    fake_switch.py <folder with one H.264 access unit per file> [--seconds N] [--burst MS] [--drop-after N]
+    fake_switch.py <folder with one H.264 access unit per file> [--seconds N] [--burst MS] [--drop-after N] [--ini FILE] [--log TEXT]
+                   [--size WxH]
 
 Make the folder with:
     gst-launch-1.0 videotestsrc num-buffers=600 ! video/x-raw,width=1280,height=720,framerate=60/1 ! nvh264enc bframes=0 \
@@ -10,7 +11,7 @@ Make the folder with:
 """
 import argparse, glob, math, os, socket, struct, sys, threading, time
 
-VIDEO, KEY, AUDIO, STATUS = 2, 4, 8, 16
+VIDEO, KEY, AUDIO, STATUS, REPORT = 2, 4, 8, 16, 256
 
 
 def packet(flags, a, b, age_us, payload):
@@ -24,7 +25,15 @@ def main():
     p.add_argument("--seconds", type=float, default=20)
     p.add_argument("--burst", type=int, default=0, help="hold frames and send them together every MS milliseconds")
     p.add_argument("--drop-after", type=float, default=0, help="close the first connection after N seconds")
+    p.add_argument("--ini", help="config.ini to send when asked for a report")
+    p.add_argument("--size", default="1280x720", help="of the pictures in the folder")
+    p.add_argument("--log", default="encoding 1280x720 (the handheld picture, 1:1)", help="what its log says about the size")
     o = p.parse_args()
+    width, height = map(int, o.size.split("x"))
+    ini = open(o.ini, "rb").read() if o.ini else b"quality = high\nmax_resolution = 1080\nscale_to_1080 = 0\n"
+    report = (b"\n===== config.ini =====\n" + ini + b"\n===== log =====\n" + b"nothing of interest\n" * 1500 +
+              b"   nvstream: " + o.log.encode() + b"\n   nvstream: network rate control - QP 20 now, 20-23 this window "
+              b"(quality setting 20), sender busy 12% on average\n\n===== end =====\n")
     aus = [open(f, "rb").read() for f in sorted(glob.glob(os.path.join(o.folder, "au*.h264")))]
     keys = [any(au[i:i + 3] == b"\0\0\1" and au[i + 3] & 31 == 5 for i in range(min(len(au) - 3, 400))) for au in aus]
     tone = [int(3000 * math.sin(2 * math.pi * 440 * i / 48000)) for i in range(4800)]
@@ -42,7 +51,7 @@ def main():
             break
         print("client connected", flush=True)
         c.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        want_key = threading.Event()
+        want_key, want_report = threading.Event(), threading.Event()
 
         def reader():
             try:
@@ -52,6 +61,8 @@ def main():
                         return
                     if m == b"SFTK":
                         want_key.set()
+                    if m == b"SFTG":
+                        want_report.set()
             except OSError:
                 pass
         threading.Thread(target=reader, daemon=True).start()
@@ -64,8 +75,13 @@ def main():
                     print("keyframe requested", flush=True)
                     while not keys[i % len(aus)]:
                         i += 1
+                if want_report.is_set():
+                    want_report.clear()
+                    print("report requested", flush=True)
+                    for k in range(0, len(report), 0x4000):
+                        out += packet(AUDIO | REPORT, 0, int(k + 0x4000 >= len(report)), 0, report[k:k + 0x4000])
                 au = aus[i % len(aus)]
-                out += packet(VIDEO | (KEY if keys[i % len(aus)] else 0), 1280, 720, 9000, au)
+                out += packet(VIDEO | (KEY if keys[i % len(aus)] else 0), width, height, 9000, au)
                 pcm = b"".join(struct.pack("<hh", tone[(n * 800 + k) % 4800], tone[(n * 800 + k) % 4800]) for k in range(800))
                 out += packet(AUDIO, 48000, 2, 0, pcm)
                 n += 1

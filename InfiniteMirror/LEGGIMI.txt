@@ -126,15 +126,24 @@ NINTENDO SWITCH (CONSOLE CON ATMOSPHÈRE)
      nella rete locale; ricorda l'ultimo indirizzo). Se non la trova scrivi l'IP della console
      (Impostazioni di sistema → Internet sulla Switch).
   3. Premi "Avvia (Switch)" e avvia un gioco sulla console.
-  - Video H.264 fino a 1920x1080, 60 FPS, SDR; audio 48 kHz stereo. Risoluzione, FPS e bitrate
-    li decide la console (impostazioni di Switch Frame Tap), quindi nell'app sono bloccati.
+  - Video H.264 fino a 1920x1080, 60 FPS, SDR; audio 48 kHz stereo. Risoluzione, FPS, codec e
+    bitrate li decide la console (impostazioni di Switch Frame Tap), quindi nell'app sono bloccati.
+  - QUALITÀ: accanto al bitrate vedi il QP, cioè quanto è compressa l'immagine (più basso è meglio:
+    20-22 alta, oltre 33 si vedono i blocchi). La console lavora a QP fisso ma lo alza da sola quando
+    la rete non regge; se succede, il registro lo dice. Rimedi: adattatore LAN nel dock, Wi-Fi a
+    5 GHz vicino al router, PC collegato via cavo.
+  - Pulsante "Qualità e 1080p...": legge le impostazioni della console (Switch Frame Tap 0.7.24 o
+    successivo), dice perché il video è a 720p e scrive sulla scheda SD il QP scelto (da 10 a 40, è
+    il "bitrate manuale"), il massimo di 1080p e scale_to_1080. Senza toccare la scheda, sulla
+    console: app Switch Frame Tap → Picture → Quality High, Maximum resolution 1080p, Scale other
+    docked sizes up to 1080p acceso.
   - La riga "Switch" del pannello Stato è il ritardo console→PC (normale/picco), misurato dall'età
     dei fotogrammi che la console invia.
-  - 1080p con la console in mano: i giochi in modalità portatile disegnano a 720p. Con la console
-    nel dock (la trasmissione via rete funziona anche così) hai il 1080p nativo. In portatile, con
-    ReverseNX-RT: apri l'overlay (Ultrahand/Tesla) → ReverseNX-RT → Docked e salva per quel gioco;
-    da quel momento il gioco parte già in Docked e non devi più fare nulla. Quando l'app riceve
-    720p te lo ricorda una volta nel registro.
+  - 1080p: con la console nel dock arriva da solo nei giochi che disegnano a 1080p. Quelli che nel
+    dock si fermano prima (per esempio a 1600x900) arrivano a 720p finché non accendi "Scale other
+    docked sizes up to 1080p". In portatile i giochi disegnano a 720p: serve ReverseNX-RT, dall'overlay
+    (Ultrahand/Tesla) → ReverseNX-RT → Docked, salva per quel gioco, poi chiudilo e riaprilo.
+    Quando arriva 720p il registro dice quale dei casi è.
   - Il collegamento USB arriverà in una versione successiva: per ora solo rete (meglio 5 GHz o
     cavo per il PC; anche la modalità diretta/hotspot del PC funziona).
   - Attenzione: usare il firmware modificato online espone al ban di Nintendo. Usalo offline o

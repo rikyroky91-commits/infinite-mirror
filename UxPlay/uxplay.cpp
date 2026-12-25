@@ -2995,6 +2995,7 @@ static void run_live_source () {
  *                         "prop scale-x 1.4", "prop fullscreen toggle"
  *   aspect <keep> <x> <y> all at once: keep the proportions or not, scale factors
  *   key                   ask the Switch / Android phone for a keyframe
+ *   report                ask the Switch for its settings and what its log says about them ("@@NXINI", "@@NXLOG")
  *   input on|off          mouse and keyboard on the video window control the device
  *   hid on|off            be a Bluetooth keyboard and mouse for the iPhone, which AirPlay cannot control
  *   quit                  shut down the receiver cleanly                                          */
@@ -3009,6 +3010,8 @@ static void *gui_command_thread (void *arg) {
             return NULL;
         } else if (!strcmp(line, "key")) {
             im_live_request_keyframe();
+        } else if (!strcmp(line, "report")) {
+            im_live_request_report();
         } else if (!strcmp(line, "input on") || !strcmp(line, "input off")) {
             im_input_enable(!strcmp(line, "input on"));
 #ifdef HAVE_BLE_HID

@@ -8,7 +8,7 @@ dir=scrcpy-win64-v5.2
 zip=$dir.zip
 if [ ! -f bin/scrcpy-server ]; then
   mkdir -p bin
-  curl -fsSL -o "bin/$zip" "https://github.com/Genymobile/scrcpy/releases/download/v5.2/$zip"
+  curl -fsSL --retry 5 --retry-delay 3 --retry-all-errors -o "bin/$zip" "https://github.com/Genymobile/scrcpy/releases/download/v5.2/$zip"
   echo "f5f70ed1f7fa09577f1b6d79743623bfd52f325c5e4d3c37eec6771d8234e0fa  bin/$zip" | sha256sum -c
   for f in $files; do bsdtar -xf "bin/$zip" -C bin --strip-components 1 "$dir/$f"; done
   rm "bin/$zip"

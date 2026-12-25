@@ -87,16 +87,22 @@ void im_live_request_keyframe(void) {
     g_mutex_unlock(&state_lock);
 }
 
+void im_live_request_report(void) {
+    g_mutex_lock(&state_lock);
+    if (source && source->request_report && !im_live_stopping()) source->request_report();
+    g_mutex_unlock(&state_lock);
+}
+
 /* ------------------------------------------------------------------ statistics, reported every second */
 
 static GMutex stats_lock;            /* audio and video may come from different threads */
 static struct {
     gint64 start, last_frame, max_gap, age_min, age_max, bytes, audio_max;
-    unsigned int frames, audio_packets, audio_resync;
+    unsigned int frames, audio_packets, audio_resync, qp_sum, qp_frames, qp_max;
     bool h265;
 } st;
 
-static void stats_frame(const im_live_frame_t *f, uint32_t wire_len) {
+static void stats_frame(const im_live_frame_t *f, uint32_t wire_len, int qp) {
     if (!opt.stats) return;
     gint64 now = now_ns();
     g_mutex_lock(&stats_lock);
@@ -111,6 +117,11 @@ static void stats_frame(const im_live_frame_t *f, uint32_t wire_len) {
     st.bytes += wire_len;
     st.frames++;
     st.h265 = f->h265;
+    if (qp >= 0) {
+        st.qp_sum += (unsigned int) qp;
+        st.qp_frames++;
+        if ((unsigned int) qp > st.qp_max) st.qp_max = (unsigned int) qp;
+    }
     g_mutex_unlock(&stats_lock);
 }
 
@@ -122,6 +133,8 @@ static gboolean stats_report(gpointer unused) {
     gint64 el = now - st.start;
     if (st.start && el >= 500 * MS) {
         double secs = (double) el / 1e9;
+        /* how coarsely the device codes the picture: what the bitrate alone does not say (a still screen needs little) */
+        if (st.qp_frames) im_live_report("@@QP %.1f %u", (double) st.qp_sum / st.qp_frames, st.qp_max);
         /* same layout as the AirPlay report; netmin/netmax carry the delay between capture and arrival
          * (Switch: capture + encode, measured by the console; Android: above the best one seen) */
         im_live_report("@@STATS kbps=%.0f fps=%.1f codec=%s gap=%.0f dropped=%u netmin=%.0f netmax=%.0f pc=%d"
@@ -233,18 +246,24 @@ static int cur_codec = -1;           /* -1 = no renderer chosen, 0 = H.264, 1 = 
 static bool codec_failed = false;
 static im_clock_t video_clock;
 
-void im_live_push_video(const im_live_frame_t *f) {
-    if (cur_codec != (int) f->h265) {
-        if (codec_failed) return;
-        video_geometry_t g = { f->width, f->height, 0, 0, f->width, f->height };
-        if (video_renderer_choose_codec_and_size(false, f->h265, &g) < 0) {
-            im_live_log(LOGGER_ERR, "no %s video renderer", f->h265 ? "H.265" : "H.264");
-            codec_failed = true;     /* say it once, not for every frame */
-            return;
-        }
-        cur_codec = f->h265;
-        cur_w = cur_h = 0;
+static bool choose_codec(bool h265, int w, int h) {
+    if (cur_codec == (int) h265) return true;
+    if (codec_failed) return false;
+    video_geometry_t g = { w, h, 0, 0, w, h };
+    if (video_renderer_choose_codec_and_size(false, h265, &g) < 0) {
+        im_live_log(LOGGER_ERR, "no %s video renderer", h265 ? "H.265" : "H.264");
+        codec_failed = true;         /* say it once, not for every frame */
+        return false;
     }
+    cur_codec = h265;
+    cur_w = cur_h = 0;
+    return true;
+}
+
+void im_live_prepare_video(bool h265) { choose_codec(h265, 1280, 720); }
+
+void im_live_push_video(const im_live_frame_t *f) {
+    if (!choose_codec(f->h265, f->width, f->height)) return;
     if (f->width != cur_w || f->height != cur_h) {
         im_live_log(LOGGER_INFO, "video %dx%d", f->width, f->height);
         cur_w = f->width;
@@ -252,6 +271,7 @@ void im_live_push_video(const im_live_frame_t *f) {
     }
     uint8_t *data = f->data;
     uint32_t n = f->len;
+    int qp = f->h265 ? -1 : h264_picture_qp(data, n);
     if (!f->h265) {
         static bool logged = false;
         uint32_t old = 0;
@@ -280,7 +300,7 @@ void im_live_push_video(const im_live_frame_t *f) {
         pts = (uint64_t) (shown * 1000 + (gint64) opt.jitter_ms * MS);
     }
     video_renderer_render_buffer(data, &len, &nal_count, &pts);
-    stats_frame(&s, f->len);
+    stats_frame(&s, f->len, qp);
 }
 
 void im_live_reset_stream(void) {

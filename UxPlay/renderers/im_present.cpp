@@ -9,6 +9,7 @@
 #include "im_present.h"
 
 #include <algorithm>
+#include <vector>
 #include <mmsystem.h>
 #include <math.h>
 #include <stdio.h>
@@ -140,6 +141,19 @@ bool Presenter::Init (GstD3D12Device *device, int video_w, int video_h, const Op
     if (!CreateSwapChain(std::max(window.Width(), 1), std::max(window.Height(), 1))) return false;
     if (want.neural_rendering) StartNeuralRendering();
     return true;
+}
+
+void Presenter::WarmUp (GstD3D12Device *device, const Options &o) {
+    Presenter p(nullptr);
+    p.gdev = (GstD3D12Device *) gst_object_ref(device);
+    p.dev = gst_d3d12_device_get_device_handle(device);
+    p.want = o;
+    if (!p.CreatePipeline()) return;
+    if (o.frame_generation) {
+        MotionEstimator motion;
+        motion.Create(p.dev, 1920, 1080);
+    }
+    if (o.upscaling && o.rtx) p.rtx.Create(p.dev, 1280, 720, 1920, 1080);
 }
 
 Presenter::~Presenter () {
@@ -568,7 +582,13 @@ void Presenter::SetView (bool keep, float sx, float sy, bool redraw) {
 
 bool Presenter::RecordDump (ID3D12Resource *target) {
     static const char *path = g_getenv("IM_PRESENTER_DUMP"), *when = g_getenv("IM_PRESENTER_DUMP_FRAME");
-    if (!path || ++dump_frames != (when ? atoi(when) : 90)) return false;
+    if (!path) return false;
+    ++dump_frames;
+    /* one frame, or a list: "1,10,30" */
+    bool wanted = false;
+    for (const char *p = when ? when : "90"; p && !wanted; p = strchr(p, ',') ? strchr(p, ',') + 1 : nullptr)
+        wanted = atoi(p) == dump_frames;
+    if (!wanted) return false;
     D3D12_RESOURCE_DESC td = target->GetDesc();
     UINT64 total = 0;
     dev->GetCopyableFootprints(&td, 0, 1, 0, &dump_layout, NULL, NULL, &total);
@@ -596,12 +616,18 @@ bool Presenter::RecordDump (ID3D12Resource *target) {
 void Presenter::SaveDump () {
     im_wait_fence(fence.Get(), fence_value, fence_event, 2000);
     unsigned char *m = nullptr;
-    FILE *fp = SUCCEEDED(dump_buffer->Map(0, NULL, (void **) &m)) ? fopen(g_getenv("IM_PRESENTER_DUMP"), "wb") : nullptr;
+    char name[1024];
+    g_snprintf(name, sizeof name, "%s.%d.ppm", g_getenv("IM_PRESENTER_DUMP"), dump_frames);
+    FILE *fp = SUCCEEDED(dump_buffer->Map(0, NULL, (void **) &m)) ? fopen(name, "wb") : nullptr;
     if (fp) {
         UINT w = dump_layout.Footprint.Width, h = dump_layout.Footprint.Height;
         fprintf(fp, "P6\n%u %u\n255\n", w, h);
-        for (UINT y = 0; y < h; y++)
-            for (UINT x = 0; x < w; x++) fwrite(m + (size_t) y * dump_layout.Footprint.RowPitch + x * 4, 1, 3, fp);
+        std::vector<unsigned char> row((size_t) w * 3);
+        for (UINT y = 0; y < h; y++) {
+            const unsigned char *in = m + (size_t) y * dump_layout.Footprint.RowPitch;
+            for (UINT x = 0; x < w; x++) memcpy(&row[(size_t) x * 3], in + (size_t) x * 4, 3);
+            fwrite(row.data(), 1, row.size(), fp);
+        }
         fclose(fp);
     }
     dump_buffer.Reset();

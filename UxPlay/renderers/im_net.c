@@ -15,6 +15,9 @@
 #define TCP_KEEPCNT   16
 #define TCP_KEEPINTVL 17
 #endif
+#ifndef SIO_TCP_SET_ACK_FREQUENCY
+#define SIO_TCP_SET_ACK_FREQUENCY _WSAIOW(IOC_VENDOR, 23)
+#endif
 #else
 #include <ifaddrs.h>
 #include <net/if.h>
@@ -200,6 +203,13 @@ void im_net_tune_stream(im_sock_t s) {
     setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (const char *) &one, sizeof one);
     setsockopt(s, SOL_SOCKET, SO_KEEPALIVE, (const char *) &one, sizeof one);
     setsockopt(s, SOL_SOCKET, SO_RCVBUF, (const char *) &rcv, sizeof rcv);
+#ifdef _WIN32
+    /* Acknowledge every segment at once. Windows otherwise holds acknowledgements back: a sender with a small buffer
+     * waits for them, and the Switch takes that wait for a full network and lowers the picture quality. */
+    int every = 1;
+    DWORD got = 0;
+    WSAIoctl(s, SIO_TCP_SET_ACK_FREQUENCY, &every, sizeof every, NULL, 0, &got, NULL, NULL);
+#endif
     /* a device that vanished (Wi-Fi lost, sleep) closes nothing: with the system's default keep-alive the
      * connection would look alive for two hours. Probe after 3 s of silence, give up after 5 lost probes. */
 #if defined(TCP_KEEPIDLE) && defined(TCP_KEEPINTVL) && defined(TCP_KEEPCNT)

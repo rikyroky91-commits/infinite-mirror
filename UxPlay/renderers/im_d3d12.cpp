@@ -11,6 +11,8 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
+#include <map>
+#include <mutex>
 #include <string>
 
 void im_report (const char *fmt, ...) {
@@ -54,7 +56,12 @@ ComPtr<ID3D12Resource> im_texture (ID3D12Device *dev, int w, int h, DXGI_FORMAT 
 }
 
 ComPtr<ID3DBlob> im_shader (const char *source, size_t length, const char *entry, const char *target) {
-    ComPtr<ID3DBlob> code, err;
+    static std::mutex lock;
+    static std::map<std::string, ComPtr<ID3DBlob>> compiled;
+    std::lock_guard<std::mutex> guard(lock);
+    ComPtr<ID3DBlob> &code = compiled[std::string(target) + " " + entry + "\n" + std::string(source, length)];
+    if (code) return code;
+    ComPtr<ID3DBlob> err;
     if (FAILED(D3DCompile(source, length, entry, NULL, NULL, entry, target, D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &err))) {
         printf("shader %s: %s\n", entry, err ? (const char *) err->GetBufferPointer() : "compilation failed");
         fflush(stdout);

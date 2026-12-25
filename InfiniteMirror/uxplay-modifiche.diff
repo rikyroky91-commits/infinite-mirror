@@ -2079,12 +2079,12 @@ index 0000000..d45d57f
 +#endif
 diff --git b/renderers/h264_sps.c b/renderers/h264_sps.c
 new file mode 100644
-index 0000000..a710fa3
+index 0000000..331bb69
 --- /dev/null
 +++ b/renderers/h264_sps.c
-@@ -0,0 +1,210 @@
+@@ -0,0 +1,318 @@
 +/*
-+ * Infinite Mirror - H.264 SPS fix-up (see h264_sps.h).
++ * Infinite Mirror - H.264 SPS fix-up and quantiser (see h264_sps.h).
 + *
 + * This program is free software; you can redistribute it and/or modify it under the terms of
 + * the GNU General Public License as published by the Free Software Foundation; either version 3
@@ -2147,25 +2147,36 @@ index 0000000..a710fa3
 +    return 0;
 +}
 +
-+size_t h264_fix_sps(const uint8_t *nal, size_t len, uint8_t *out, size_t out_size, uint32_t *old_value) {
-+    static uint8_t rbsp[1024], bits[1024];
-+    if (len < 4 || len > sizeof(rbsp)) return 0;
-+    size_t rn = 0;
-+    for (size_t i = 1, z = 0; i < len; i++) {           /* remove emulation prevention bytes */
++/* a NAL's payload (after its header byte) without the emulation prevention bytes */
++static size_t unescape(const uint8_t *nal, size_t len, uint8_t *rbsp, size_t size) {
++    size_t n = 0;
++    for (size_t i = 1, z = 0; i < len && n < size; i++) {
 +        if (z >= 2 && nal[i] == 3) { z = 0; continue; }
-+        rbsp[rn++] = nal[i];
++        rbsp[n++] = nal[i];
 +        z = nal[i] == 0 ? z + 1 : 0;
 +    }
-+    bits_t r = { rbsp, rn, 0, false };
++    return n;
++}
++
++typedef struct {
++    uint32_t level, frame_num_bits, poc_type, poc_bits;
++    bool planes, poc_always_zero, frames_only;     /* colour planes coded apart; no delta_pic_order; no fields */
++    uint64_t mbs;
++} sps_t;
++
++/* everything up to the VUI */
++static void read_sps(bits_t *rp, sps_t *s) {
++    bits_t r = *rp;
++    memset(s, 0, sizeof *s);
 +    uint32_t profile = rd(&r, 8);
 +    rd(&r, 8);
-+    uint32_t level = rd(&r, 8);
++    s->level = rd(&r, 8);
 +    rd_ue(&r);
 +    if (profile == 100 || profile == 110 || profile == 122 || profile == 244 || profile == 44 || profile == 83 ||
 +        profile == 86 || profile == 118 || profile == 128 || profile == 138 || profile == 139 || profile == 134 ||
 +        profile == 135) {
 +        uint32_t cf = rd_ue(&r);
-+        if (cf == 3) rd(&r, 1);
++        if (cf == 3) s->planes = rd(&r, 1);
 +        rd_ue(&r); rd_ue(&r); rd(&r, 1);
 +        if (rd(&r, 1)) {
 +            for (int i = 0; i < (cf != 3 ? 8 : 12) && !r.bad; i++) {
@@ -2178,20 +2189,32 @@ index 0000000..a710fa3
 +            }
 +        }
 +    }
-+    rd_ue(&r);
-+    uint32_t poc_type = rd_ue(&r);
-+    if (poc_type == 0) rd_ue(&r);
-+    else if (poc_type == 1) {
-+        rd(&r, 1); rd_se(&r); rd_se(&r);
++    s->frame_num_bits = rd_ue(&r) + 4;
++    s->poc_type = rd_ue(&r);
++    if (s->poc_type == 0) s->poc_bits = rd_ue(&r) + 4;
++    else if (s->poc_type == 1) {
++        s->poc_always_zero = rd(&r, 1); rd_se(&r); rd_se(&r);
 +        uint32_t k = rd_ue(&r);
 +        for (uint32_t i = 0; i < k && i < 256 && !r.bad; i++) rd_se(&r);
 +    }
 +    rd_ue(&r); rd(&r, 1);
-+    uint64_t mbs = (uint64_t) rd_ue(&r) + 1;
-+    mbs *= (uint64_t) rd_ue(&r) + 1;
-+    if (!rd(&r, 1)) { rd(&r, 1); mbs *= 2; }              /* frame_mbs_only, mb_adaptive */
++    s->mbs = (uint64_t) rd_ue(&r) + 1;
++    s->mbs *= (uint64_t) rd_ue(&r) + 1;
++    s->frames_only = rd(&r, 1);
++    if (!s->frames_only) { rd(&r, 1); s->mbs *= 2; }      /* mb_adaptive */
 +    rd(&r, 1);
 +    if (rd(&r, 1)) { rd_ue(&r); rd_ue(&r); rd_ue(&r); rd_ue(&r); }
++    if (s->frame_num_bits > 16 || s->poc_bits > 16) r.bad = true;
++    *rp = r;
++}
++
++size_t h264_fix_sps(const uint8_t *nal, size_t len, uint8_t *out, size_t out_size, uint32_t *old_value) {
++    static uint8_t rbsp[1024], bits[1024];
++    if (len < 4 || len > sizeof(rbsp)) return 0;
++    size_t rn = unescape(nal, len, rbsp, sizeof rbsp);
++    bits_t r = { rbsp, rn, 0, false };
++    sps_t sps;
++    read_sps(&r, &sps);
 +    if (!rd(&r, 1)) return 0;                           /* no VUI */
 +    if (rd(&r, 1) && rd(&r, 8) == 255) rd(&r, 32);
 +    if (rd(&r, 1)) rd(&r, 1);
@@ -2209,8 +2232,8 @@ index 0000000..a710fa3
 +    uint32_t reorder = rd_ue(&r);
 +    size_t at = r.p;
 +    uint32_t dpb = rd_ue(&r);
-+    uint32_t limit = max_dpb_mbs(level), target = H264_DPB_FRAMES;
-+    if (limit && limit / mbs < target) target = (uint32_t) (limit / mbs);
++    uint32_t limit = max_dpb_mbs(sps.level), target = H264_DPB_FRAMES;
++    if (limit && limit / sps.mbs < target) target = (uint32_t) (limit / sps.mbs);
 +    if (r.bad || reorder != 0 || dpb >= target) return 0;
 +    *old_value = dpb;
 +
@@ -2293,14 +2316,100 @@ index 0000000..a710fa3
 +    *n = (uint32_t) on;
 +    return fixed;
 +}
++
++/* ------------------------------------------------------------------ how coarsely a picture is coded */
++
++typedef struct {
++    bool known, cabac, bottom_poc, redundant, weighted;
++    int32_t qp;
++} pps_t;
++
++static void read_pps(bits_t *r, pps_t *p) {
++    memset(p, 0, sizeof *p);
++    rd_ue(r); rd_ue(r);                                    /* ids */
++    p->cabac = rd(r, 1);
++    p->bottom_poc = rd(r, 1);
++    if (rd_ue(r)) return;                                  /* slice groups: nobody uses them */
++    rd_ue(r); rd_ue(r);                                    /* references */
++    p->weighted = rd(r, 1); rd(r, 2);
++    p->qp = 26 + rd_se(r); rd_se(r); rd_se(r);
++    rd(r, 2);                                              /* deblocking, constrained intra */
++    p->redundant = rd(r, 1);
++    p->known = !r->bad;
++}
++
++static int slice_qp(bits_t *r, uint8_t header, const sps_t *sps, const pps_t *pps) {
++    bool idr = (header & 31) == 5;
++    rd_ue(r);
++    uint32_t type = rd_ue(r) % 5;                          /* 0 P, 1 B, 2 I */
++    if (type == 1 || type > 2) return -1;
++    rd_ue(r);
++    if (sps->planes) rd(r, 2);
++    rd(r, (int) sps->frame_num_bits);
++    bool field = false;
++    if (!sps->frames_only && rd(r, 1)) { field = true; rd(r, 1); }
++    if (idr) rd_ue(r);
++    if (sps->poc_type == 0) {
++        rd(r, (int) sps->poc_bits);
++        if (pps->bottom_poc && !field) rd_se(r);
++    } else if (sps->poc_type == 1 && !sps->poc_always_zero) {
++        rd_se(r);
++        if (pps->bottom_poc && !field) rd_se(r);
++    }
++    if (pps->redundant) rd_ue(r);
++    if (type == 0) {
++        if (pps->weighted) return -1;
++        if (rd(r, 1)) rd_ue(r);                            /* another number of references */
++        if (rd(r, 1)) while (!r->bad && rd_ue(r) != 3) rd_ue(r);                 /* another order of them */
++    }
++    if ((header >> 5) & 3) {                               /* a reference picture: how the others are kept */
++        if (idr) rd(r, 2);
++        else if (rd(r, 1)) {
++            uint32_t op;
++            while (!r->bad && (op = rd_ue(r)) != 0) {
++                if (op != 5) rd_ue(r);
++                if (op == 3) rd_ue(r);
++            }
++        }
++    }
++    if (pps->cabac && type != 2) rd_ue(r);
++    int32_t qp = pps->qp + rd_se(r);
++    return r->bad || qp < 0 || qp > 51 ? -1 : (int) qp;
++}
++
++int h264_picture_qp(const uint8_t *data, uint32_t n) {
++    static sps_t sps;
++    static pps_t pps;
++    static bool have_sps = false;
++    uint8_t rbsp[512];
++    for (uint32_t i = 0; i + 4 < n; i++) {
++        if (data[i] || data[i + 1] || data[i + 2] != 1) continue;
++        const uint8_t *nal = data + i + 3;
++        int type = nal[0] & 31;
++        if (type != 7 && type != 8 && type != 1 && type != 5) { i += 3; continue; }
++        bits_t r = { rbsp, unescape(nal, n - i - 3, rbsp, sizeof rbsp), 0, false };
++        if (type == 7) {
++            read_sps(&r, &sps);
++            have_sps = !r.bad;
++            pps.known = false;
++        } else if (type == 8) {
++            read_pps(&r, &pps);
++        } else {
++            return have_sps && pps.known ? slice_qp(&r, nal[0], &sps, &pps) : -1;
++        }
++        i += 3;
++    }
++    return -1;
++}
 diff --git b/renderers/h264_sps.h b/renderers/h264_sps.h
 new file mode 100644
-index 0000000..c06d7fd
+index 0000000..7936535
 --- /dev/null
 +++ b/renderers/h264_sps.h
-@@ -0,0 +1,34 @@
+@@ -0,0 +1,40 @@
 +/*
-+ * Infinite Mirror - H.264 SPS fix-up, so that hardware decoders do not hold every picture.
++ * Infinite Mirror - H.264 headers: the SPS fix-up that keeps hardware decoders from holding every picture,
++ * and how coarsely each picture was coded.
 + *
 + * This program is free software; you can redistribute it and/or modify it under the terms of
 + * the GNU General Public License as published by the Free Software Foundation; either version 3
@@ -2327,6 +2436,11 @@ index 0000000..c06d7fd
 + * or data itself when nothing changes. *n is updated; *old_value (may be NULL) = the value replaced.
 + * Not reentrant: one stream at a time. */
 +uint8_t *h264_fix_access_unit(uint8_t *data, uint32_t *n, uint32_t *old_value);
++
++/* The quantiser of an Annex-B access unit's first slice: 0 (perfect) to 51 (worst); every 6 more halve the precision.
++ * -1 = unknown (no SPS and PPS seen yet, or a kind of stream this does not read: B pictures, weighted prediction).
++ * Remembers the last SPS and PPS; not reentrant: one stream at a time. */
++int h264_picture_qp(const uint8_t *data, uint32_t n);
 +
 +#ifdef __cplusplus
 +}
@@ -2669,10 +2783,10 @@ index 0000000..7641066
 +#endif
 diff --git b/renderers/im_d3d12.cpp b/renderers/im_d3d12.cpp
 new file mode 100644
-index 0000000..b19a0a3
+index 0000000..cf5093a
 --- /dev/null
 +++ b/renderers/im_d3d12.cpp
-@@ -0,0 +1,86 @@
+@@ -0,0 +1,93 @@
 +/*
 + * Infinite Mirror - small Direct3D 12 helpers (see im_d3d12.h).
 + *
@@ -2686,6 +2800,8 @@ index 0000000..b19a0a3
 +#include <stdarg.h>
 +#include <stdio.h>
 +#include <string.h>
++#include <map>
++#include <mutex>
 +#include <string>
 +
 +void im_report (const char *fmt, ...) {
@@ -2729,7 +2845,12 @@ index 0000000..b19a0a3
 +}
 +
 +ComPtr<ID3DBlob> im_shader (const char *source, size_t length, const char *entry, const char *target) {
-+    ComPtr<ID3DBlob> code, err;
++    static std::mutex lock;
++    static std::map<std::string, ComPtr<ID3DBlob>> compiled;
++    std::lock_guard<std::mutex> guard(lock);
++    ComPtr<ID3DBlob> &code = compiled[std::string(target) + " " + entry + "\n" + std::string(source, length)];
++    if (code) return code;
++    ComPtr<ID3DBlob> err;
 +    if (FAILED(D3DCompile(source, length, entry, NULL, NULL, entry, target, D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &err))) {
 +        printf("shader %s: %s\n", entry, err ? (const char *) err->GetBufferPointer() : "compilation failed");
 +        fflush(stdout);
@@ -4127,10 +4248,10 @@ index 0000000..9c893ac
 +#endif
 diff --git b/renderers/im_live.c b/renderers/im_live.c
 new file mode 100644
-index 0000000..02e6d1f
+index 0000000..98ce4ae
 --- /dev/null
 +++ b/renderers/im_live.c
-@@ -0,0 +1,350 @@
+@@ -0,0 +1,370 @@
 +/*
 + * Infinite Mirror - what every live source that is not AirPlay has in common (see im_live.h).
 + *
@@ -4220,16 +4341,22 @@ index 0000000..02e6d1f
 +    g_mutex_unlock(&state_lock);
 +}
 +
++void im_live_request_report(void) {
++    g_mutex_lock(&state_lock);
++    if (source && source->request_report && !im_live_stopping()) source->request_report();
++    g_mutex_unlock(&state_lock);
++}
++
 +/* ------------------------------------------------------------------ statistics, reported every second */
 +
 +static GMutex stats_lock;            /* audio and video may come from different threads */
 +static struct {
 +    gint64 start, last_frame, max_gap, age_min, age_max, bytes, audio_max;
-+    unsigned int frames, audio_packets, audio_resync;
++    unsigned int frames, audio_packets, audio_resync, qp_sum, qp_frames, qp_max;
 +    bool h265;
 +} st;
 +
-+static void stats_frame(const im_live_frame_t *f, uint32_t wire_len) {
++static void stats_frame(const im_live_frame_t *f, uint32_t wire_len, int qp) {
 +    if (!opt.stats) return;
 +    gint64 now = now_ns();
 +    g_mutex_lock(&stats_lock);
@@ -4244,6 +4371,11 @@ index 0000000..02e6d1f
 +    st.bytes += wire_len;
 +    st.frames++;
 +    st.h265 = f->h265;
++    if (qp >= 0) {
++        st.qp_sum += (unsigned int) qp;
++        st.qp_frames++;
++        if ((unsigned int) qp > st.qp_max) st.qp_max = (unsigned int) qp;
++    }
 +    g_mutex_unlock(&stats_lock);
 +}
 +
@@ -4255,6 +4387,8 @@ index 0000000..02e6d1f
 +    gint64 el = now - st.start;
 +    if (st.start && el >= 500 * MS) {
 +        double secs = (double) el / 1e9;
++        /* how coarsely the device codes the picture: what the bitrate alone does not say (a still screen needs little) */
++        if (st.qp_frames) im_live_report("@@QP %.1f %u", (double) st.qp_sum / st.qp_frames, st.qp_max);
 +        /* same layout as the AirPlay report; netmin/netmax carry the delay between capture and arrival
 +         * (Switch: capture + encode, measured by the console; Android: above the best one seen) */
 +        im_live_report("@@STATS kbps=%.0f fps=%.1f codec=%s gap=%.0f dropped=%u netmin=%.0f netmax=%.0f pc=%d"
@@ -4366,18 +4500,24 @@ index 0000000..02e6d1f
 +static bool codec_failed = false;
 +static im_clock_t video_clock;
 +
-+void im_live_push_video(const im_live_frame_t *f) {
-+    if (cur_codec != (int) f->h265) {
-+        if (codec_failed) return;
-+        video_geometry_t g = { f->width, f->height, 0, 0, f->width, f->height };
-+        if (video_renderer_choose_codec_and_size(false, f->h265, &g) < 0) {
-+            im_live_log(LOGGER_ERR, "no %s video renderer", f->h265 ? "H.265" : "H.264");
-+            codec_failed = true;     /* say it once, not for every frame */
-+            return;
-+        }
-+        cur_codec = f->h265;
-+        cur_w = cur_h = 0;
++static bool choose_codec(bool h265, int w, int h) {
++    if (cur_codec == (int) h265) return true;
++    if (codec_failed) return false;
++    video_geometry_t g = { w, h, 0, 0, w, h };
++    if (video_renderer_choose_codec_and_size(false, h265, &g) < 0) {
++        im_live_log(LOGGER_ERR, "no %s video renderer", h265 ? "H.265" : "H.264");
++        codec_failed = true;         /* say it once, not for every frame */
++        return false;
 +    }
++    cur_codec = h265;
++    cur_w = cur_h = 0;
++    return true;
++}
++
++void im_live_prepare_video(bool h265) { choose_codec(h265, 1280, 720); }
++
++void im_live_push_video(const im_live_frame_t *f) {
++    if (!choose_codec(f->h265, f->width, f->height)) return;
 +    if (f->width != cur_w || f->height != cur_h) {
 +        im_live_log(LOGGER_INFO, "video %dx%d", f->width, f->height);
 +        cur_w = f->width;
@@ -4385,6 +4525,7 @@ index 0000000..02e6d1f
 +    }
 +    uint8_t *data = f->data;
 +    uint32_t n = f->len;
++    int qp = f->h265 ? -1 : h264_picture_qp(data, n);
 +    if (!f->h265) {
 +        static bool logged = false;
 +        uint32_t old = 0;
@@ -4413,7 +4554,7 @@ index 0000000..02e6d1f
 +        pts = (uint64_t) (shown * 1000 + (gint64) opt.jitter_ms * MS);
 +    }
 +    video_renderer_render_buffer(data, &len, &nal_count, &pts);
-+    stats_frame(&s, f->len);
++    stats_frame(&s, f->len, qp);
 +}
 +
 +void im_live_reset_stream(void) {
@@ -4483,10 +4624,10 @@ index 0000000..02e6d1f
 +}
 diff --git b/renderers/im_live.h b/renderers/im_live.h
 new file mode 100644
-index 0000000..dcecce6
+index 0000000..966afae
 --- /dev/null
 +++ b/renderers/im_live.h
-@@ -0,0 +1,77 @@
+@@ -0,0 +1,82 @@
 +/*
 + * Infinite Mirror - what every live source that is not AirPlay has in common.
 + *
@@ -4525,6 +4666,7 @@ index 0000000..dcecce6
 +    void (*run)(void);                /* reads the device until im_live_stopping(); own thread */
 +    void (*interrupt)(void);          /* wakes run() up when it is blocked on the device */
 +    void (*request_keyframe)(void);   /* may be NULL */
++    void (*request_report)(void);     /* may be NULL: the device's own settings and log */
 +} im_live_source_t;
 +
 +/* Runs until the video window is closed or im_live_quit(). The video renderer must already be
@@ -4535,6 +4677,7 @@ index 0000000..dcecce6
 +void im_live_quit(void);
 +bool im_live_quit_requested(void);
 +void im_live_request_keyframe(void);
++void im_live_request_report(void);
 +
 +/* ---- for the sources */
 +bool im_live_stopping(void);
@@ -4553,6 +4696,9 @@ index 0000000..dcecce6
 +    int64_t capture_us;        /* device clock when the picture was captured, -1 = unknown */
 +    uint32_t age_us;           /* capture -> sent, measured by the device; 0 = unknown */
 +} im_live_frame_t;
++/* Gets decoder and window going before the first picture, when the codec is known: until they are, a device that
++ * is already sending finds nobody reading. Not needed for im_live_push_video(). */
++void im_live_prepare_video(bool h265);
 +void im_live_push_video(const im_live_frame_t *frame);
 +/* S16LE, 48 kHz, stereo */
 +void im_live_push_audio(const uint8_t *data, uint32_t len);
@@ -4927,10 +5073,10 @@ index 0000000..9d3c31f
 +#endif
 diff --git b/renderers/im_net.c b/renderers/im_net.c
 new file mode 100644
-index 0000000..36e99a0
+index 0000000..61a791f
 --- /dev/null
 +++ b/renderers/im_net.c
-@@ -0,0 +1,211 @@
+@@ -0,0 +1,221 @@
 +/*
 + * Infinite Mirror - small socket helpers shared by the live sources (see im_net.h).
 + *
@@ -4947,6 +5093,9 @@ index 0000000..36e99a0
 +#define TCP_KEEPIDLE  3
 +#define TCP_KEEPCNT   16
 +#define TCP_KEEPINTVL 17
++#endif
++#ifndef SIO_TCP_SET_ACK_FREQUENCY
++#define SIO_TCP_SET_ACK_FREQUENCY _WSAIOW(IOC_VENDOR, 23)
 +#endif
 +#else
 +#include <ifaddrs.h>
@@ -5133,6 +5282,13 @@ index 0000000..36e99a0
 +    setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (const char *) &one, sizeof one);
 +    setsockopt(s, SOL_SOCKET, SO_KEEPALIVE, (const char *) &one, sizeof one);
 +    setsockopt(s, SOL_SOCKET, SO_RCVBUF, (const char *) &rcv, sizeof rcv);
++#ifdef _WIN32
++    /* Acknowledge every segment at once. Windows otherwise holds acknowledgements back: a sender with a small buffer
++     * waits for them, and the Switch takes that wait for a full network and lowers the picture quality. */
++    int every = 1;
++    DWORD got = 0;
++    WSAIoctl(s, SIO_TCP_SET_ACK_FREQUENCY, &every, sizeof every, NULL, 0, &got, NULL, NULL);
++#endif
 +    /* a device that vanished (Wi-Fi lost, sleep) closes nothing: with the system's default keep-alive the
 +     * connection would look alive for two hours. Probe after 3 s of silence, give up after 5 lost probes. */
 +#if defined(TCP_KEEPIDLE) && defined(TCP_KEEPINTVL) && defined(TCP_KEEPCNT)
@@ -5441,10 +5597,10 @@ index 0000000..78da719
 +}
 diff --git b/renderers/im_present.cpp b/renderers/im_present.cpp
 new file mode 100644
-index 0000000..d99ea48
+index 0000000..1ed2dc1
 --- /dev/null
 +++ b/renderers/im_present.cpp
-@@ -0,0 +1,608 @@
+@@ -0,0 +1,634 @@
 +/*
 + * Infinite Mirror - Direct3D 12 video presenter (see im_present.h).
 + *
@@ -5456,6 +5612,7 @@ index 0000000..d99ea48
 +#include "im_present.h"
 +
 +#include <algorithm>
++#include <vector>
 +#include <mmsystem.h>
 +#include <math.h>
 +#include <stdio.h>
@@ -5587,6 +5744,19 @@ index 0000000..d99ea48
 +    if (!CreateSwapChain(std::max(window.Width(), 1), std::max(window.Height(), 1))) return false;
 +    if (want.neural_rendering) StartNeuralRendering();
 +    return true;
++}
++
++void Presenter::WarmUp (GstD3D12Device *device, const Options &o) {
++    Presenter p(nullptr);
++    p.gdev = (GstD3D12Device *) gst_object_ref(device);
++    p.dev = gst_d3d12_device_get_device_handle(device);
++    p.want = o;
++    if (!p.CreatePipeline()) return;
++    if (o.frame_generation) {
++        MotionEstimator motion;
++        motion.Create(p.dev, 1920, 1080);
++    }
++    if (o.upscaling && o.rtx) p.rtx.Create(p.dev, 1280, 720, 1920, 1080);
 +}
 +
 +Presenter::~Presenter () {
@@ -6015,7 +6185,13 @@ index 0000000..d99ea48
 +
 +bool Presenter::RecordDump (ID3D12Resource *target) {
 +    static const char *path = g_getenv("IM_PRESENTER_DUMP"), *when = g_getenv("IM_PRESENTER_DUMP_FRAME");
-+    if (!path || ++dump_frames != (when ? atoi(when) : 90)) return false;
++    if (!path) return false;
++    ++dump_frames;
++    /* one frame, or a list: "1,10,30" */
++    bool wanted = false;
++    for (const char *p = when ? when : "90"; p && !wanted; p = strchr(p, ',') ? strchr(p, ',') + 1 : nullptr)
++        wanted = atoi(p) == dump_frames;
++    if (!wanted) return false;
 +    D3D12_RESOURCE_DESC td = target->GetDesc();
 +    UINT64 total = 0;
 +    dev->GetCopyableFootprints(&td, 0, 1, 0, &dump_layout, NULL, NULL, &total);
@@ -6043,22 +6219,28 @@ index 0000000..d99ea48
 +void Presenter::SaveDump () {
 +    im_wait_fence(fence.Get(), fence_value, fence_event, 2000);
 +    unsigned char *m = nullptr;
-+    FILE *fp = SUCCEEDED(dump_buffer->Map(0, NULL, (void **) &m)) ? fopen(g_getenv("IM_PRESENTER_DUMP"), "wb") : nullptr;
++    char name[1024];
++    g_snprintf(name, sizeof name, "%s.%d.ppm", g_getenv("IM_PRESENTER_DUMP"), dump_frames);
++    FILE *fp = SUCCEEDED(dump_buffer->Map(0, NULL, (void **) &m)) ? fopen(name, "wb") : nullptr;
 +    if (fp) {
 +        UINT w = dump_layout.Footprint.Width, h = dump_layout.Footprint.Height;
 +        fprintf(fp, "P6\n%u %u\n255\n", w, h);
-+        for (UINT y = 0; y < h; y++)
-+            for (UINT x = 0; x < w; x++) fwrite(m + (size_t) y * dump_layout.Footprint.RowPitch + x * 4, 1, 3, fp);
++        std::vector<unsigned char> row((size_t) w * 3);
++        for (UINT y = 0; y < h; y++) {
++            const unsigned char *in = m + (size_t) y * dump_layout.Footprint.RowPitch;
++            for (UINT x = 0; x < w; x++) memcpy(&row[(size_t) x * 3], in + (size_t) x * 4, 3);
++            fwrite(row.data(), 1, row.size(), fp);
++        }
 +        fclose(fp);
 +    }
 +    dump_buffer.Reset();
 +}
 diff --git b/renderers/im_present.h b/renderers/im_present.h
 new file mode 100644
-index 0000000..8ab8fc5
+index 0000000..12ec4da
 --- /dev/null
 +++ b/renderers/im_present.h
-@@ -0,0 +1,143 @@
+@@ -0,0 +1,146 @@
 +/*
 + * Infinite Mirror - Direct3D 12 video presenter: draws every decoded frame into the video window.
 + *
@@ -6103,6 +6285,9 @@ index 0000000..8ab8fc5
 +    ~Presenter ();
 +
 +    bool Init (GstD3D12Device *device, int video_w, int video_h, const Options &o);
++    /* What Init() and the first frame spend most of their time on - shaders, the test of RTX - done beforehand and
++     * thrown away: the results stay in memory. From any thread. */
++    static void WarmUp (GstD3D12Device *device, const Options &o);
 +    void Frame (GstD3D12Frame *frame);
 +    void SetView (bool keep, float sx, float sy, bool redraw);
 +    void SetFullscreen (bool on) { window.SetFullscreen(on); }
@@ -6236,10 +6421,10 @@ index 0000000..f3afe92
 +#endif
 diff --git b/renderers/im_rtxvsr.cpp b/renderers/im_rtxvsr.cpp
 new file mode 100644
-index 0000000..6d0ad40
+index 0000000..d478133
 --- /dev/null
 +++ b/renderers/im_rtxvsr.cpp
-@@ -0,0 +1,168 @@
+@@ -0,0 +1,170 @@
 +/*
 + * Infinite Mirror - RTX Video Super Resolution (see im_rtxvsr.h).
 + *
@@ -6359,6 +6544,8 @@ index 0000000..6d0ad40
 +    return ready = proven = true;
 +}
 +
++std::atomic<bool> RtxUpscaler::proven{false};
++
 +/* The driver accepts the request even when it will not do it (older card, switched off in NVIDIA's settings): enlarge
 + * a drawn picture without and with it, and see whether anything changes. */
 +bool RtxUpscaler::Works () {
@@ -6410,10 +6597,10 @@ index 0000000..6d0ad40
 +}
 diff --git b/renderers/im_rtxvsr.h b/renderers/im_rtxvsr.h
 new file mode 100644
-index 0000000..d0dc448
+index 0000000..d829eb1
 --- /dev/null
 +++ b/renderers/im_rtxvsr.h
-@@ -0,0 +1,60 @@
+@@ -0,0 +1,62 @@
 +/*
 + * Infinite Mirror - RTX Video Super Resolution: the AI upscaling built into NVIDIA's driver (RTX 20 and later).
 + *
@@ -6433,6 +6620,7 @@ index 0000000..d0dc448
 +#define IM_RTXVSR_H
 +
 +#include "im_d3d12.h"
++#include <atomic>
 +#include <d3d11_4.h>
 +
 +class RtxUpscaler {
@@ -6452,7 +6640,8 @@ index 0000000..d0dc448
 +
 +private:
 +    int in_w = 0, in_h = 0, W = 0, H = 0;
-+    bool ready = false, proven = false;
++    bool ready = false;
++    static std::atomic<bool> proven;           /* once is enough for the whole program */
 +    ComPtr<ID3D11Device5> dev11;
 +    ComPtr<ID3D11DeviceContext4> context;
 +    ComPtr<ID3D11VideoDevice> video;
@@ -6476,10 +6665,10 @@ index 0000000..d0dc448
 +#endif
 diff --git b/renderers/im_sink.cpp b/renderers/im_sink.cpp
 new file mode 100644
-index 0000000..5142a0e
+index 0000000..9a75281
 --- /dev/null
 +++ b/renderers/im_sink.cpp
-@@ -0,0 +1,268 @@
+@@ -0,0 +1,289 @@
 +/*
 + * Infinite Mirror - GStreamer element "imd3d12sink": Direct3D 12 frames from the pipeline to the presenter.
 + *
@@ -6495,6 +6684,7 @@ index 0000000..5142a0e
 +#else
 +
 +#include "im_present.h"
++#include <thread>
 +
 +GST_DEBUG_CATEGORY_STATIC (im_sink_debug);
 +#define GST_CAT_DEFAULT im_sink_debug
@@ -6504,6 +6694,7 @@ index 0000000..5142a0e
 +    GstD3D12Device *device;
 +    GstVideoInfo info;
 +    Presenter *presenter;
++    std::thread *warm_up;
 +    GMutex lock;
 +    gboolean fullscreen, keep_aspect, redraw, frame_generation, upscaling, rtx, neural_rendering;
 +    gfloat scale_x, scale_y, neural_intensity;
@@ -6604,17 +6795,43 @@ index 0000000..5142a0e
 +    return GST_BASE_SINK_CLASS(im_sink_parent_class)->query(sink, query);
 +}
 +
++static Presenter::Options options (ImSink *self) {
++    Presenter::Options o;
++    o.frame_generation = self->frame_generation;
++    o.upscaling = self->upscaling;
++    o.rtx = self->rtx;
++    o.neural_rendering = self->neural_rendering;
++    o.neural_intensity = self->neural_intensity;
++    o.fullscreen = self->fullscreen;
++    o.show_at_once = !gst_base_sink_get_sync(GST_BASE_SINK(self));
++    return o;
++}
++
 +static gboolean im_sink_start (GstBaseSink *sink) {
 +    ImSink *self = IM_SINK(sink);
 +    if (!gst_d3d12_ensure_element_data(GST_ELEMENT(sink), -1, &self->device)) {
 +        GST_ELEMENT_ERROR(sink, RESOURCE, NOT_FOUND, ("No Direct3D 12 device"), (NULL));
 +        return FALSE;
 +    }
++    /* before the first frame there is time (the Switch or the phone is still being looked for) */
++    g_mutex_lock(&self->lock);
++    Presenter::Options o = options(self);
++    g_mutex_unlock(&self->lock);
++    GstD3D12Device *device = (GstD3D12Device *) gst_object_ref(self->device);
++    self->warm_up = new std::thread([device, o] {
++        Presenter::WarmUp(device, o);
++        gst_object_unref(device);
++    });
 +    return TRUE;
 +}
 +
 +static gboolean im_sink_stop (GstBaseSink *sink) {
 +    ImSink *self = IM_SINK(sink);
++    if (self->warm_up) {
++        self->warm_up->join();
++        delete self->warm_up;
++        self->warm_up = NULL;
++    }
 +    g_mutex_lock(&self->lock);
 +    Presenter *p = self->presenter;
 +    self->presenter = NULL;
@@ -6629,14 +6846,7 @@ index 0000000..5142a0e
 +    if (!gst_video_info_from_caps(&self->info, caps)) return FALSE;
 +    g_mutex_lock(&self->lock);
 +    bool need = self->presenter == NULL;
-+    Presenter::Options o;
-+    o.frame_generation = self->frame_generation;
-+    o.upscaling = self->upscaling;
-+    o.rtx = self->rtx;
-+    o.neural_rendering = self->neural_rendering;
-+    o.neural_intensity = self->neural_intensity;
-+    o.fullscreen = self->fullscreen;
-+    o.show_at_once = !gst_base_sink_get_sync(sink);
++    Presenter::Options o = options(self);
 +    g_mutex_unlock(&self->lock);
 +    if (!need) return TRUE;
 +    Presenter *p = new Presenter(GST_ELEMENT(sink));
@@ -7305,10 +7515,10 @@ index 0000000..82a1374
 +#endif
 diff --git b/renderers/nx_source.c b/renderers/nx_source.c
 new file mode 100644
-index 0000000..5226b8a
+index 0000000..104d00c
 --- /dev/null
 +++ b/renderers/nx_source.c
-@@ -0,0 +1,366 @@
+@@ -0,0 +1,408 @@
 +/*
 + * Infinite Mirror - Nintendo Switch source (see nx_source.h).
 + *
@@ -7323,7 +7533,8 @@ index 0000000..5226b8a
 + *   flags: 2 video (H.264 Annex-B access unit), 4 keyframe, 8 audio (S16LE 48 kHz stereo),
 + *          8|16 status (why there is no picture), 8|256 log report, 128 "takes a controller".
 + *   An empty header (flags 0, size 0) only checks that the viewer reads.
-+ *   Viewer -> console: "SFTK" asks for a keyframe now.
++ *   Viewer -> console: "SFTK" asks for a keyframe now; "SFTG" (0.7.24 and later) for its settings and log, which
++ *   come as text in pieces of a log report: parts under "===== name =====", height 1 on the last piece.
 + *
 + * This program is free software; you can redistribute it and/or modify it under the terms of
 + * the GNU General Public License as published by the Free Software Foundation; either version 3
@@ -7506,6 +7717,12 @@ index 0000000..5226b8a
 +    g_mutex_unlock(&sock_lock);
 +}
 +
++static void nx_request_report(void) {
++    g_mutex_lock(&sock_lock);
++    if (cur_sock != IM_BAD_SOCK) im_net_send_full(cur_sock, "SFTG", 4);
++    g_mutex_unlock(&sock_lock);
++}
++
 +static void nx_interrupt(void) {
 +    g_mutex_lock(&sock_lock);
 +    if (cur_sock != IM_BAD_SOCK) shutdown(cur_sock, 2);
@@ -7537,6 +7754,30 @@ index 0000000..5226b8a
 +    im_live_report("@@STATUS %s", line);
 +}
 +
++/* The console's report, for the GUI: its settings ("@@NXINI key = value"), the last thing its log says about size
++ * and quality ("@@NXLOG text"), then "@@NXEND". The rest stays here. */
++static void handle_report(char *text) {
++    static const char *const about[] = { "nvstream: encoding ", "network rate control", "the game's picture size", "nvstream: content " };
++    char *last[G_N_ELEMENTS(about)] = { NULL };
++    enum { OTHER, SETTINGS, LOG } part = OTHER;
++    for (char *line = text, *next; line; line = next) {
++        next = strchr(line, '\n');
++        if (next) *next++ = 0;
++        sanitize(line);
++        g_strstrip(line);
++        if (!strncmp(line, "===== ", 6)) {
++            part = !strncmp(line + 6, "config.ini", 10) ? SETTINGS :
++                   !strncmp(line + 6, "log ", 4) || !strncmp(line + 6, "lines held", 10) ? LOG : OTHER;
++        } else if (part == SETTINGS && line[0] != '#' && line[0] != ';' && strchr(line, '=')) {
++            im_live_report("@@NXINI %.200s", line);
++        } else if (part == LOG) {
++            for (size_t i = 0; i < G_N_ELEMENTS(about); i++) if (strstr(line, about[i])) last[i] = line;
++        }
++    }
++    for (size_t i = 0; i < G_N_ELEMENTS(about); i++) if (last[i]) im_live_report("@@NXLOG %.300s", last[i]);
++    im_live_report("@@NXEND");
++}
++
 +/* Reads packets until the connection ends. false = whoever answered never spoke like a console. */
 +static bool session(im_sock_t s, const char *ip) {
 +    static uint8_t *buf = NULL;
@@ -7544,6 +7785,7 @@ index 0000000..5226b8a
 +    bool have_key = false, confirmed = false;
 +    gint64 connected = now_ns(), last_key_req = connected;
 +    char last_status[256] = "";
++    GString *report = g_string_new(NULL);
 +    nx_request_keyframe();
 +    while (!im_live_stopping()) {
 +        uint8_t h[32];
@@ -7599,7 +7841,14 @@ index 0000000..5226b8a
 +            break;
 +        }
 +
-+        if (flags & F_REPORT) continue;
++        if (flags & F_REPORT) {
++            if (report->len < 1024 * 1024) g_string_append_len(report, (const char *) buf, (gssize) n);
++            if (ht == 1) {
++                handle_report(report->str);
++                g_string_truncate(report, 0);
++            }
++            continue;
++        }
 +        if (flags & F_STATUS) {
 +            handle_status(buf, n, last_status, sizeof last_status);
 +            continue;
@@ -7629,10 +7878,12 @@ index 0000000..5226b8a
 +        im_live_frame_t f = { buf, n, (int) w, (int) ht, false, -1, age };
 +        im_live_push_video(&f);
 +    }
++    g_string_free(report, TRUE);
 +    return confirmed || im_live_stopping();
 +}
 +
 +static void nx_run(void) {
++    im_live_prepare_video(false);      /* always H.264 */
 +    while (!im_live_stopping()) {
 +        uint32_t ip = 0;
 +        im_sock_t s = find_console(&ip);
@@ -7671,7 +7922,8 @@ index 0000000..5226b8a
 +}
 +
 +void nx_source_run(logger_t *logger, const char *console, const im_live_options_t *options) {
-+    static const im_live_source_t source = { "Nintendo Switch", "nx", nx_run, nx_interrupt, nx_request_keyframe };
++    static const im_live_source_t source = { "Nintendo Switch", "nx", nx_run, nx_interrupt, nx_request_keyframe,
++                                             nx_request_report };
 +    target = console && *console ? console : "auto";
 +    im_live_run(logger, options, &source);
 +}
@@ -7991,7 +8243,7 @@ index 0000000..7419f7d
 +
 +#endif
 diff --git a/renderers/video_renderer.c b/renderers/video_renderer.c
-index b6c1f1c..d1bf30c 100644
+index b6c1f1c..668cfb7 100644
 --- a/renderers/video_renderer.c
 +++ b/renderers/video_renderer.c
 @@ -20,10 +20,15 @@
@@ -8010,7 +8262,7 @@ index b6c1f1c..d1bf30c 100644
  
  static uintptr_t external_window_handle = 0;
  
-@@ -195,6 +200,187 @@ static const char jpeg_caps[]="image/jpeg";
+@@ -195,6 +200,215 @@ static const char jpeg_caps[]="image/jpeg";
  static const char h264_caps[]="video/x-h264,stream-format=(string)byte-stream,alignment=(string)au";
  static const char h265_caps[]="video/x-h265,stream-format=(string)byte-stream,alignment=(string)au";
  
@@ -8150,6 +8402,33 @@ index b6c1f1c..d1bf30c 100644
 +    gst_caps_unref(caps);
 +}
 +
++/* A stream may name the matrix of its colours but not their range, primaries or curve (some phones). What it leaves out
++ * is what everybody means by video - limited range, BT.709 - but the Direct3D 12 decoder took it for full range: a
++ * washed-out picture. */
++static GstPadProbeReturn complete_colorimetry (GstPad *pad, GstPadProbeInfo *info, gpointer user_data) {
++    GstEvent *event = GST_PAD_PROBE_INFO_EVENT(info);
++    if (GST_EVENT_TYPE(event) != GST_EVENT_CAPS) return GST_PAD_PROBE_OK;
++    GstCaps *caps = NULL;
++    gst_event_parse_caps(event, &caps);
++    const gchar *text = gst_structure_get_string(gst_caps_get_structure(caps, 0), "colorimetry");
++    GstVideoColorimetry c;
++    if (!text || !gst_video_colorimetry_from_string(&c, text)) return GST_PAD_PROBE_OK;
++    if (c.range != GST_VIDEO_COLOR_RANGE_UNKNOWN && c.primaries != GST_VIDEO_COLOR_PRIMARIES_UNKNOWN &&
++        c.transfer != GST_VIDEO_TRANSFER_UNKNOWN) return GST_PAD_PROBE_OK;
++    if (c.range == GST_VIDEO_COLOR_RANGE_UNKNOWN) c.range = GST_VIDEO_COLOR_RANGE_16_235;
++    if (c.primaries == GST_VIDEO_COLOR_PRIMARIES_UNKNOWN) c.primaries = GST_VIDEO_COLOR_PRIMARIES_BT709;
++    if (c.transfer == GST_VIDEO_TRANSFER_UNKNOWN) c.transfer = GST_VIDEO_TRANSFER_BT709;
++    gchar *full = gst_video_colorimetry_to_string(&c);
++    if (!full) return GST_PAD_PROBE_OK;
++    caps = gst_caps_copy(caps);
++    gst_caps_set_simple(caps, "colorimetry", G_TYPE_STRING, full, NULL);
++    g_free(full);
++    GST_PAD_PROBE_INFO_DATA(info) = gst_event_new_caps(caps);
++    gst_caps_unref(caps);
++    gst_event_unref(event);
++    return GST_PAD_PROBE_OK;
++}
++
 +static void attach_caps_reporter (GstElement *pipeline) {
 +    GstIterator *it = gst_bin_iterate_recurse(GST_BIN(pipeline));
 +    GValue item = G_VALUE_INIT;
@@ -8174,6 +8453,7 @@ index b6c1f1c..d1bf30c 100644
 +            /* what the iPhone actually sends: codec, profile (main-10 = 10 bit), size, colorimetry */
 +            pad = gst_element_get_static_pad(element, "src");
 +            tag = "SOURCE";
++            if (pad) gst_pad_add_probe(pad, GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM, complete_colorimetry, NULL, NULL);
 +        } else if (GST_OBJECT_FLAG_IS_SET(element, GST_ELEMENT_FLAG_SINK)) {
 +            /* what reaches the screen */
 +            pad = gst_element_get_static_pad(element, "sink");
@@ -8198,7 +8478,7 @@ index b6c1f1c..d1bf30c 100644
  GstElement *make_video_sink(const char *videosink, const char *videosink_options) {
      /* used to build a videosink for playbin, using the user-specified string "videosink" */ 
      GstElement *video_sink = gst_element_factory_make(videosink, "videosink");
-@@ -276,6 +462,9 @@ void video_renderer_init(logger_t *render_logger, const char *server_name, video
+@@ -276,6 +490,9 @@ void video_renderer_init(logger_t *render_logger, const char *server_name, video
  
      logger = render_logger;
      logger_debug = (logger_get_level(logger) >= LOGGER_DEBUG);
@@ -8208,7 +8488,7 @@ index b6c1f1c..d1bf30c 100644
      hls_seek_enabled = FALSE;
      hls_playing = FALSE;
      hls_seek_start = -1;
-@@ -377,11 +566,19 @@ void video_renderer_init(logger_t *render_logger, const char *server_name, video
+@@ -377,11 +594,19 @@ void video_renderer_init(logger_t *render_logger, const char *server_name, video
              if (jpeg_pipeline) {
                  g_string_append(launch, "jpegdec ");
              } else {
@@ -8228,7 +8508,7 @@ index b6c1f1c..d1bf30c 100644
                  } else {
                      g_string_append(launch, "rtph264pay ");
                      g_string_append(launch, rtp_pipeline);
-@@ -392,7 +589,11 @@ void video_renderer_init(logger_t *render_logger, const char *server_name, video
+@@ -392,7 +617,11 @@ void video_renderer_init(logger_t *render_logger, const char *server_name, video
                  append_videoflip(launch, &videoflip[0], &videoflip[1]);
                  g_string_append(launch, converter);
                  g_string_append(launch, " ! ");
@@ -8241,7 +8521,7 @@ index b6c1f1c..d1bf30c 100644
                  if (jpeg_pipeline) {
                      g_string_append(launch, " imagefreeze allow-replace=TRUE ! textoverlay name=metadata_overlay ! ");
                  }
-@@ -446,6 +647,16 @@ void video_renderer_init(logger_t *render_logger, const char *server_name, video
+@@ -446,6 +675,16 @@ void video_renderer_init(logger_t *render_logger, const char *server_name, video
              g_string_free(launch, TRUE);
              gst_caps_unref(caps);
              gst_object_unref(clock);
@@ -8258,7 +8538,7 @@ index b6c1f1c..d1bf30c 100644
              if (jpeg_pipeline) {
                   renderer_type[i]->textsrc = gst_bin_get_by_name(GST_BIN(renderer_type[i]->pipeline), "metadata_overlay");
                   g_object_set(G_OBJECT(renderer_type[i]->textsrc), "text", "", "shaded-background", TRUE, "font-desc", "Sans, 16",  NULL);
-@@ -658,6 +869,12 @@ uint64_t video_renderer_render_buffer(unsigned char* data, int *data_len, int *n
+@@ -658,6 +897,12 @@ uint64_t video_renderer_render_buffer(unsigned char* data, int *data_len, int *n
          //g_print("video latency %8.6f\n", (double) latency / SECOND_IN_NSECS);
          if (sync) {
              GST_BUFFER_PTS(buffer) = pts;
@@ -8271,7 +8551,7 @@ index b6c1f1c..d1bf30c 100644
          }
          gst_buffer_fill(buffer, 0, data, *data_len);
          gst_app_src_push_buffer (GST_APP_SRC(renderer->appsrc), buffer);
-@@ -782,6 +999,7 @@ static void video_renderer_destroy_instance(video_renderer_t *renderer) {
+@@ -782,6 +1027,7 @@ static void video_renderer_destroy_instance(video_renderer_t *renderer) {
  }
  
  void video_renderer_destroy() {
@@ -8279,7 +8559,7 @@ index b6c1f1c..d1bf30c 100644
      for (int i = 0; i < n_renderers; i++) {
          if (renderer_type[i]) {
              video_renderer_destroy_instance(renderer_type[i]);
-@@ -937,6 +1155,7 @@ static gboolean gstreamer_video_pipeline_bus_callback(GstBus *bus, GstMessage *m
+@@ -937,6 +1183,7 @@ static gboolean gstreamer_video_pipeline_bus_callback(GstBus *bus, GstMessage *m
          logger_log(logger, LOGGER_INFO, "GStreamer error (video): %s %s", GST_MESSAGE_SRC_NAME(message),err->message);
          if (strstr(err->message, "Output window was closed")) {
              closed_window = TRUE;
@@ -8307,14 +8587,15 @@ index 4a6e012..9c4e3d9 100644
  void video_renderer_set_device_model(const char *model, const char *name);
 diff --git b/tests/fake_switch.py b/tests/fake_switch.py
 new file mode 100644
-index 0000000..5f5116e
+index 0000000..33afef7
 --- /dev/null
 +++ b/tests/fake_switch.py
-@@ -0,0 +1,88 @@
+@@ -0,0 +1,104 @@
 +#!/usr/bin/env python3
 +"""Infinite Mirror - pretends to be a Switch running Switch Frame Tap (SFTR v2, port 9950).
 +
-+    fake_switch.py <folder with one H.264 access unit per file> [--seconds N] [--burst MS] [--drop-after N]
++    fake_switch.py <folder with one H.264 access unit per file> [--seconds N] [--burst MS] [--drop-after N] [--ini FILE] [--log TEXT]
++                   [--size WxH]
 +
 +Make the folder with:
 +    gst-launch-1.0 videotestsrc num-buffers=600 ! video/x-raw,width=1280,height=720,framerate=60/1 ! nvh264enc bframes=0 \
@@ -8323,7 +8604,7 @@ index 0000000..5f5116e
 +"""
 +import argparse, glob, math, os, socket, struct, sys, threading, time
 +
-+VIDEO, KEY, AUDIO, STATUS = 2, 4, 8, 16
++VIDEO, KEY, AUDIO, STATUS, REPORT = 2, 4, 8, 16, 256
 +
 +
 +def packet(flags, a, b, age_us, payload):
@@ -8337,7 +8618,15 @@ index 0000000..5f5116e
 +    p.add_argument("--seconds", type=float, default=20)
 +    p.add_argument("--burst", type=int, default=0, help="hold frames and send them together every MS milliseconds")
 +    p.add_argument("--drop-after", type=float, default=0, help="close the first connection after N seconds")
++    p.add_argument("--ini", help="config.ini to send when asked for a report")
++    p.add_argument("--size", default="1280x720", help="of the pictures in the folder")
++    p.add_argument("--log", default="encoding 1280x720 (the handheld picture, 1:1)", help="what its log says about the size")
 +    o = p.parse_args()
++    width, height = map(int, o.size.split("x"))
++    ini = open(o.ini, "rb").read() if o.ini else b"quality = high\nmax_resolution = 1080\nscale_to_1080 = 0\n"
++    report = (b"\n===== config.ini =====\n" + ini + b"\n===== log =====\n" + b"nothing of interest\n" * 1500 +
++              b"   nvstream: " + o.log.encode() + b"\n   nvstream: network rate control - QP 20 now, 20-23 this window "
++              b"(quality setting 20), sender busy 12% on average\n\n===== end =====\n")
 +    aus = [open(f, "rb").read() for f in sorted(glob.glob(os.path.join(o.folder, "au*.h264")))]
 +    keys = [any(au[i:i + 3] == b"\0\0\1" and au[i + 3] & 31 == 5 for i in range(min(len(au) - 3, 400))) for au in aus]
 +    tone = [int(3000 * math.sin(2 * math.pi * 440 * i / 48000)) for i in range(4800)]
@@ -8355,7 +8644,7 @@ index 0000000..5f5116e
 +            break
 +        print("client connected", flush=True)
 +        c.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-+        want_key = threading.Event()
++        want_key, want_report = threading.Event(), threading.Event()
 +
 +        def reader():
 +            try:
@@ -8365,6 +8654,8 @@ index 0000000..5f5116e
 +                        return
 +                    if m == b"SFTK":
 +                        want_key.set()
++                    if m == b"SFTG":
++                        want_report.set()
 +            except OSError:
 +                pass
 +        threading.Thread(target=reader, daemon=True).start()
@@ -8377,8 +8668,13 @@ index 0000000..5f5116e
 +                    print("keyframe requested", flush=True)
 +                    while not keys[i % len(aus)]:
 +                        i += 1
++                if want_report.is_set():
++                    want_report.clear()
++                    print("report requested", flush=True)
++                    for k in range(0, len(report), 0x4000):
++                        out += packet(AUDIO | REPORT, 0, int(k + 0x4000 >= len(report)), 0, report[k:k + 0x4000])
 +                au = aus[i % len(aus)]
-+                out += packet(VIDEO | (KEY if keys[i % len(aus)] else 0), 1280, 720, 9000, au)
++                out += packet(VIDEO | (KEY if keys[i % len(aus)] else 0), width, height, 9000, au)
 +                pcm = b"".join(struct.pack("<hh", tone[(n * 800 + k) % 4800], tone[(n * 800 + k) % 4800]) for k in range(800))
 +                out += packet(AUDIO, 48000, 2, 0, pcm)
 +                n += 1
@@ -8540,10 +8836,10 @@ index 0000000..715691b
 +}
 diff --git b/tests/test_core.c b/tests/test_core.c
 new file mode 100644
-index 0000000..a52ebca
+index 0000000..800847d
 --- /dev/null
 +++ b/tests/test_core.c
-@@ -0,0 +1,305 @@
+@@ -0,0 +1,353 @@
 +/*
 + * Infinite Mirror - tests of the modules that only turn bytes into bytes. Run with ctest.
 + *
@@ -8696,6 +8992,53 @@ index 0000000..a52ebca
 +    CHECK(h264_fix_access_unit(p_frame, &len, &old) == p_frame && len == sizeof p_frame);
 +}
 +
++/* ---- H.264 quantiser: headers as the Switch's encoder writes them (POC type 0, CABAC) */
++
++static size_t slice(uint8_t *au, bool idr, int32_t delta) {
++    writer_t w;
++    memset(&w, 0, sizeof w);
++    put(&w, 1, 32); put(&w, idr ? 0x65 : 0x41, 8);
++    ue(&w, 0); ue(&w, idr ? 7 : 5); ue(&w, 0); put(&w, 3, 4);       /* first block, I or P, PPS, frame_num */
++    if (idr) ue(&w, 1);
++    put(&w, 6, 4);                                                    /* POC */
++    if (!idr) { put(&w, 0, 1); put(&w, 0, 1); }                       /* references as they are */
++    put(&w, 0, idr ? 2 : 1);
++    if (!idr) ue(&w, 0);                                              /* cabac_init_idc */
++    ue(&w, delta > 0 ? (uint32_t) (2 * delta - 1) : (uint32_t) (-2 * delta));
++    put(&w, 1, 1);
++    memcpy(au, w.b, (w.p + 7) / 8 + 4);
++    return (w.p + 7) / 8 + 4;
++}
++
++static void test_qp(void) {
++    uint8_t au[256];
++    writer_t w;
++    size_t n = slice(au, false, 0);
++    CHECK(h264_picture_qp(au, (uint32_t) n) == -1);                   /* nothing known yet */
++    memset(&w, 0, sizeof w);
++    put(&w, 1, 32); put(&w, 0x67, 8); put(&w, 100, 8); put(&w, 0, 8); put(&w, 32, 8);
++    ue(&w, 0); ue(&w, 1); ue(&w, 0); ue(&w, 0); put(&w, 0, 1); put(&w, 0, 1);       /* id, 4:2:0, 8 bit, no matrices */
++    ue(&w, 0); ue(&w, 0); ue(&w, 0); ue(&w, 1); put(&w, 0, 1);        /* 4 bits of frame_num, POC type 0, 4 bits */
++    ue(&w, 79); ue(&w, 44); put(&w, 1, 1); put(&w, 1, 1); put(&w, 0, 1); put(&w, 0, 1); put(&w, 1, 1);
++    size_t m = (w.p + 7) / 8;
++    memcpy(au, w.b, m);
++    memset(&w, 0, sizeof w);
++    put(&w, 1, 32); put(&w, 0x68, 8);
++    ue(&w, 0); ue(&w, 0); put(&w, 1, 1); put(&w, 0, 1); ue(&w, 0); ue(&w, 0); ue(&w, 0); put(&w, 0, 3);
++    ue(&w, 0); ue(&w, 0); ue(&w, 0); put(&w, 4, 3); put(&w, 1, 1);    /* quantiser 26 */
++    memcpy(au + m, w.b, (w.p + 7) / 8);
++    m += (w.p + 7) / 8;
++    n = m + slice(au + m, true, -6);
++    CHECK(h264_picture_qp(au, (uint32_t) n) == 20);
++    n = slice(au, false, 18);
++    CHECK(h264_picture_qp(au, (uint32_t) n) == 44);
++    n = slice(au, false, -4);
++    CHECK(h264_picture_qp(au, (uint32_t) n) == 22);
++    n = slice(au, false, 40);
++    CHECK(h264_picture_qp(au, (uint32_t) n) == -1);                   /* impossible: damaged */
++    for (uint32_t cut = 0; cut < 7; cut++) CHECK(h264_picture_qp(au, cut) == -1);
++}
++
 +/* ---- clock recovery */
 +
 +static void test_clock(void) {
@@ -8840,6 +9183,7 @@ index 0000000..a52ebca
 +    test_scrcpy_headers();
 +    test_scrcpy_keys();
 +    test_sps();
++    test_qp();
 +    test_clock();
 +    test_hid();
 +#ifdef _WIN32
@@ -9862,7 +10206,7 @@ index 0000000..aef7add
 \ No newline at end of file
 diff --git b/third_party/fidelityfx/fetch.sh b/third_party/fidelityfx/fetch.sh
 new file mode 100644
-index 0000000..26aa387
+index 0000000..3cdd554
 --- /dev/null
 +++ b/third_party/fidelityfx/fetch.sh
 @@ -0,0 +1,13 @@
@@ -9873,7 +10217,7 @@ index 0000000..26aa387
 +mkdir -p bin
 +base=https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/v2.4.0/Kits/FidelityFX/signedbin
 +for f in amd_fidelityfx_loader_dx12.dll amd_fidelityfx_framegeneration_dx12.dll; do
-+  [ -f "bin/$f" ] || curl -fsSL -o "bin/$f" "$base/$f"
++  [ -f "bin/$f" ] || curl -fsSL --retry 5 --retry-delay 3 --retry-all-errors -o "bin/$f" "$base/$f"
 +done
 +sha256sum -c <<'EOF'
 +e2191d3c0828be45eb8affd4e3ec0378f2293adc345b772a7170edcf3b021ecb  bin/amd_fidelityfx_loader_dx12.dll
@@ -15123,7 +15467,7 @@ index 0000000..324cba5
 +THE SOFTWARE.
 diff --git b/third_party/scrcpy/fetch.sh b/third_party/scrcpy/fetch.sh
 new file mode 100644
-index 0000000..c2f8820
+index 0000000..20f0a35
 --- /dev/null
 +++ b/third_party/scrcpy/fetch.sh
 @@ -0,0 +1,21 @@
@@ -15137,7 +15481,7 @@ index 0000000..c2f8820
 +zip=$dir.zip
 +if [ ! -f bin/scrcpy-server ]; then
 +  mkdir -p bin
-+  curl -fsSL -o "bin/$zip" "https://github.com/Genymobile/scrcpy/releases/download/v5.2/$zip"
++  curl -fsSL --retry 5 --retry-delay 3 --retry-all-errors -o "bin/$zip" "https://github.com/Genymobile/scrcpy/releases/download/v5.2/$zip"
 +  echo "f5f70ed1f7fa09577f1b6d79743623bfd52f325c5e4d3c37eec6771d8234e0fa  bin/$zip" | sha256sum -c
 +  for f in $files; do bsdtar -xf "bin/$zip" -C bin --strip-components 1 "$dir/$f"; done
 +  rm "bin/$zip"
@@ -15149,7 +15493,7 @@ index 0000000..c2f8820
 +24c077cb675b72adfa759e9d46a561585201a999fba172e196de85c71aae7e56  bin/scrcpy-server
 +SUMS
 diff --git a/uxplay.cpp b/uxplay.cpp
-index 38dd417..2a33b2b 100644
+index 38dd417..af319eb 100644
 --- a/uxplay.cpp
 +++ b/uxplay.cpp
 @@ -73,6 +73,13 @@
@@ -15277,7 +15621,7 @@ index 38dd417..2a33b2b 100644
          mux_renderer_push_audio(data->data, data->data_len, data->ntp_time_remote);
      }
      if (use_audio) {
-@@ -2855,7 +2925,157 @@ extern "C" void audio_process (void *cls, raop_ntp_t *ntp, audio_decode_struct *
+@@ -2855,7 +2925,160 @@ extern "C" void audio_process (void *cls, raop_ntp_t *ntp, audio_decode_struct *
      }
  }
  
@@ -15351,6 +15695,7 @@ index 38dd417..2a33b2b 100644
 + *                         "prop scale-x 1.4", "prop fullscreen toggle"
 + *   aspect <keep> <x> <y> all at once: keep the proportions or not, scale factors
 + *   key                   ask the Switch / Android phone for a keyframe
++ *   report                ask the Switch for its settings and what its log says about them ("@@NXINI", "@@NXLOG")
 + *   input on|off          mouse and keyboard on the video window control the device
 + *   hid on|off            be a Bluetooth keyboard and mouse for the iPhone, which AirPlay cannot control
 + *   quit                  shut down the receiver cleanly                                          */
@@ -15365,6 +15710,8 @@ index 38dd417..2a33b2b 100644
 +            return NULL;
 +        } else if (!strcmp(line, "key")) {
 +            im_live_request_keyframe();
++        } else if (!strcmp(line, "report")) {
++            im_live_request_report();
 +        } else if (!strcmp(line, "input on") || !strcmp(line, "input off")) {
 +            im_input_enable(!strcmp(line, "input on"));
 +#ifdef HAVE_BLE_HID
@@ -15435,7 +15782,7 @@ index 38dd417..2a33b2b 100644
      if (dump_video) {
          dump_video_to_file(data->data, data->data_len);
      }
-@@ -3477,6 +3697,15 @@ int main (int argc, char *argv[]) {
+@@ -3477,6 +3700,15 @@ int main (int argc, char *argv[]) {
          read_config_file(config_file.c_str(), argv[0]);
      }
      parse_arguments (argc, argv);
@@ -15451,7 +15798,7 @@ index 38dd417..2a33b2b 100644
  
  #if !defined(__APPLE__) || !defined(UXPLAY_HAVE_APPLE_P2P)
      if (peer_to_peer) {
-@@ -3708,7 +3937,14 @@ int main (int argc, char *argv[]) {
+@@ -3708,7 +3940,14 @@ int main (int argc, char *argv[]) {
      logger_set_callback(render_logger, log_callback, NULL);
      logger_set_level(render_logger, log_level);
  
@@ -15466,7 +15813,7 @@ index 38dd417..2a33b2b 100644
          audio_renderer_init(render_logger, audiosink.c_str(), &audio_sync, &video_sync, audio_rtp_pipeline.c_str());
      } else {
          LOGI("audio_disabled");
-@@ -3847,6 +4083,9 @@ int main (int argc, char *argv[]) {
+@@ -3847,6 +4086,9 @@ int main (int argc, char *argv[]) {
  }
   
  static void cleanup() {
