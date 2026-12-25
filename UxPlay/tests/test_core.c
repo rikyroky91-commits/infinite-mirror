@@ -13,8 +13,10 @@
 #include "../renderers/im_clock.h"
 #include "../renderers/scrcpy_proto.h"
 #ifdef _WIN32
+#include <glib.h>
 #include "../renderers/adb_client.h"
 #include "../renderers/android_source.h"
+#include "../renderers/nx_usb.h"
 #endif
 
 static int failures = 0, checks = 0;
@@ -336,6 +338,91 @@ static void test_android_options(void) {
 }
 #endif
 
+#ifdef _WIN32
+/* a cable that delivers the given transfers one after the other, each read by one or more calls */
+typedef struct { const uint8_t *data; int size; } transfer_t;
+typedef struct { const transfer_t *t; int count, at, offset; } cable_t;
+
+static int cable_read(void *ctx, uint8_t *buf, uint32_t cap, int timeout_ms) {
+    cable_t *c = (cable_t *) ctx;
+    (void) timeout_ms;
+    if (c->at == c->count) return NX_USB_GONE;
+    const transfer_t *t = &c->t[c->at];
+    if (t->size < 0) {                 /* one of the NX_USB_ codes */
+        c->at++;
+        return t->size;
+    }
+    CHECK(cap % 512 == 0);
+    int n = t->size - c->offset;
+    if (n > (int) cap) n = (int) cap;
+    memcpy(buf, t->data + c->offset, (size_t) n);
+    c->offset += n;
+    if (c->offset == t->size) {
+        c->at++;
+        c->offset = 0;
+    }
+    return n;
+}
+
+static const uint8_t *usb_header(uint32_t size) {
+    static uint8_t h[8][32];
+    static int k;
+    uint8_t *p = h[k++ % 8];
+    memset(p, 0, 32);
+    memcpy(p, "SFTR\2", 5);
+    for (int i = 0; i < 4; i++) p[20 + i] = (uint8_t) (size >> (8 * i));
+    return p;
+}
+
+static void test_usb(void) {
+    static uint8_t body[3 * 1024 * 1024];
+    for (size_t i = 0; i < sizeof body; i++) body[i] = (uint8_t) (i * 7 + i / 512);
+    uint8_t *buf = NULL;
+    uint32_t cap = 0;
+    bool lost = false;
+#define NEXT(c) (lost = false, nx_usb_packet(cable_read, &(c), 512, &buf, &cap, &lost))
+#define CABLE(...) const transfer_t list[] = { __VA_ARGS__ }; cable_t c = { list, (int) (sizeof list / sizeof *list), 0, 0 }
+    {   /* sizes around whole USB packets, nothing to say, a pause in the middle, more than one read */
+        CABLE({ usb_header(700), 32 }, { body, 700 }, { usb_header(1024), 32 }, { body, 1024 }, { usb_header(0), 32 },
+              { NULL, NX_USB_TIMEOUT }, { usb_header(512), 32 }, { NULL, NX_USB_TIMEOUT }, { body, 512 }, { body, 0 },
+              { usb_header(sizeof body), 32 }, { body, sizeof body }, { usb_header(1), 32 }, { body, 1 });
+        CHECK(NEXT(c) == 732 && !lost && !memcmp(buf + 32, body, 700));
+        CHECK(NEXT(c) == 32 + 1024 && !lost && !memcmp(buf + 32, body, 1024));
+        CHECK(NEXT(c) == 32 && !lost);
+        CHECK(NEXT(c) == 0 && !lost);
+        CHECK(NEXT(c) == 32 + 512 && !lost);
+        CHECK(NEXT(c) == 0 && !lost);              /* the empty transfer after a full one */
+        CHECK(NEXT(c) == (int) (32 + sizeof body) && !lost && !memcmp(buf + 32, body, sizeof body));
+        CHECK(NEXT(c) == 33 && !lost);
+        CHECK(NEXT(c) == NX_USB_GONE);
+    }
+    {   /* begun in the middle of a picture: found again at the next header */
+        CABLE({ body, 1300 }, { usb_header(600), 32 }, { body, 600 });
+        int n, skipped = 0;
+        while ((n = NEXT(c)) == 0 && lost) skipped++;
+        CHECK(n == 632 && skipped == 3);
+    }
+    {   /* a picture cut short, one that fails, a size that cannot be */
+        CABLE({ usb_header(5000), 32 }, { body, 1000 }, { usb_header(600), 32 }, { body, 600 },
+              { usb_header(5000), 32 }, { NULL, NX_USB_ERROR }, { usb_header(0xF0000000u), 32 }, { usb_header(8), 32 }, { body, 8 });
+        CHECK(NEXT(c) == 0 && lost);
+        CHECK(NEXT(c) == 632 && !lost);
+        CHECK(NEXT(c) == 0 && lost);
+        CHECK(NEXT(c) == 0 && lost);
+        CHECK(NEXT(c) == 40 && !lost);
+    }
+    {   /* unplugged, or silent for good, in the middle */
+        CABLE({ usb_header(5000), 32 }, { NULL, NX_USB_GONE });
+        CHECK(NEXT(c) == NX_USB_GONE);
+        const transfer_t t = { NULL, NX_USB_TIMEOUT };
+        const transfer_t silent[] = { { usb_header(5000), 32 }, t, t, t, t, t, t, t };
+        cable_t s = { silent, 8, 0, 0 };
+        CHECK(NEXT(s) == NX_USB_GONE && s.at < 8);
+    }
+    g_free(buf);
+}
+#endif
+
 int main(void) {
     test_scrcpy_messages();
     test_scrcpy_headers();
@@ -345,6 +432,7 @@ int main(void) {
     test_clock();
     test_hid();
 #ifdef _WIN32
+    test_usb();
     test_adb();
     test_android_options();
 #endif

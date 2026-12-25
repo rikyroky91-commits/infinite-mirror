@@ -1153,8 +1153,9 @@ static void print_info (char *name) {
     printf("-vsync [x]Mirror mode: sync audio to video using timestamps (default)\n");
     printf("          x is optional audio delay: millisecs, decimal, can be neg.\n");
     printf("-vsync no Switch off audio/(server)video timestamp synchronization \n");
-    printf("-nx auto|ip Play a Nintendo Switch running Switch Frame Tap (TCP 9950)\n");
-    printf("          instead of acting as an AirPlay receiver: \"auto\" finds it\n");
+    printf("-nx x     Play a Nintendo Switch running Switch Frame Tap instead of\n");
+    printf("          acting as an AirPlay receiver: x is its address, \"auto\" finds\n");
+    printf("          it on the network, \"usb\" on a cable, \"any\" wherever it is\n");
     printf("-async [x]Audio-Only mode: sync audio to client video (default: no)\n");
     printf("-async no Switch off audio/(client)video timestamp synchronization\n");
     printf("-db l[:h] Set minimum volume attenuation to l dB (decibels, negative);\n");
@@ -1942,7 +1943,7 @@ static void parse_arguments (int argc, char *argv[]) {
         } else if (arg == "-stats") {
             gui_stats = true;
         } else if (arg == "-nx") {
-            /* Infinite Mirror: Nintendo Switch source. auto | auto:<last ip> | <ip>[:port] */
+            /* Infinite Mirror: Nintendo Switch source, see nx_source_run() */
             if (!option_has_value(i, argc, arg, argv[i+1])) exit(1);
             nx_target = argv[++i];
 #ifdef _WIN32

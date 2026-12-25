@@ -1,7 +1,7 @@
 // Infinite Mirror - what the receiver says. Lines that start with "@@" are for this program, the rest goes to the log.
 //   all sources    @@STATS, @@QP <average> <worst>, @@SOURCE <caps>, @@DISPLAY <caps>, @@CLIENT <ok|denied>|<name>|<model>, @@DISCONNECTED,
 //                  @@STATUS <n>|<title>|<detail> (why there is no picture; empty title = it is back), @@KEY DoubleClick
-//   Switch         @@NXSEARCH <what>, @@NXFOUND <ip>, @@NXINI <setting>, @@NXLOG <line>, @@NXEND
+//   Switch         @@NXSEARCH <what>, @@NXFOUND <ip>|usb, @@NXINI <setting>, @@NXLOG <line>, @@NXEND
 //   Android        @@ANDROID searching | serial=.. sdk=.. dex=0|1
 //   video window   @@UPSCALE, @@FG, @@FGRATE, @@NR, @@INPUT captured|released
 //   iPhone input   @@HID waiting|connected|off|unavailable <why>
@@ -170,7 +170,19 @@ static void OnStatus(const std::string &rest) {
 
 static void OnSwitchSearch(const std::string &w) {
     std::wstring s;
-    if (w == "beacon") s = L"Cerco la Switch in rete…";
+    if (w == "usb none") s = L"In attesa della Switch sul cavo USB…";
+    else if (w == "usb driver") {
+        SetText(CTL_ST_STATE, L"Switch sul cavo: manca il driver");
+        OfferSwitchDriver();
+        return;
+    } else if (w == "usb webcam") {
+        s = L"La Switch è in modalità webcam";
+        AppendLog(L"[Switch] sul cavo c'è la modalità webcam. Sulla console: app Switch Frame Tap → Stream → Connection → USB - PC viewer, poi riavviala.");
+    } else if (w == "usb busy") {
+        s = L"Switch sul cavo: già in uso";
+        AppendLog(L"[Switch] un altro programma usa la Switch sul cavo: chiudi il visualizzatore di Switch Frame Tap o NXBeam.");
+    }
+    else if (w == "beacon") s = L"Cerco la Switch in rete…";
     else if (const char *net = After(w, "scan ")) s = L"Cerco la Switch sulla rete " + Widen(net) + L"…";
     else if (const char *ip = After(w, "connect ")) s = L"Collegamento a " + Widen(ip) + L"…";
     else if (const char *bad = After(w, "invalid ")) {
@@ -334,8 +346,9 @@ void HandleLine(const std::string &line) {
     else if ((r = After(line, "@@CLIENT "))) OnClient(r);
     else if ((r = After(line, "@@NXSEARCH "))) OnSwitchSearch(r);
     else if ((r = After(line, "@@NXFOUND "))) {
-        AppendLog(L"[Switch] collegata a " + Widen(r));
-        if (g.nxLast != Widen(r)) { g.nxLast = Widen(r); SaveSettings(); }  // tried first next time
+        live.usb = !strcmp(r, "usb");
+        AppendLog(live.usb ? L"[Switch] collegata con il cavo USB" : L"[Switch] collegata a " + Widen(r));
+        if (!live.usb && g.nxLast != Widen(r)) { g.nxLast = Widen(r); SaveSettings(); }  // tried first next time
     }
     else if ((r = After(line, "@@QP "))) { nx::OnQp(atof(r)); LogRaw(line); }
     else if ((r = After(line, "@@NXINI "))) { nx::OnReport(r, nullptr); LogRaw(line); }

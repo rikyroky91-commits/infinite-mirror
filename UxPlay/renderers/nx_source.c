@@ -1,6 +1,8 @@
 /*
  * Infinite Mirror - Nintendo Switch source (see nx_source.h).
  *
+ * Two ways to the console, chosen in its own settings: the network, or a USB cable (nx_usb.c).
+ *
  * Wire format ("SFTR" v2, little-endian), as published by Switch Frame Tap:
  *   TCP 9950 on the console, one viewer at a time; the console also broadcasts
  *   "SFTAP1 <ip> <port> ..." on UDP 9951 about once a second while nobody is connected.
@@ -27,6 +29,9 @@
 #include <glib.h>
 #include "im_live.h"
 #include "nx_source.h"
+#ifdef _WIN32
+#include "nx_usb.h"
+#endif
 
 #define SFT_MAGIC     0x52544653u   /* "SFTR" */
 #define F_VIDEO       2
@@ -46,15 +51,78 @@
 #define MS            1000000LL     /* ns */
 #define READ_TIMEOUT_MS 5000        /* a packet that has begun must be complete within this time */
 
-static const char *target = "auto";
-static GMutex sock_lock;
-static im_sock_t cur_sock = IM_BAD_SOCK;
+static bool by_usb, by_net;           /* where to look for the console */
+static const char *net_target;        /* "auto", "auto:<ip>" or an address */
+
+/* the connection: a socket, or the cable */
+typedef struct {
+    im_sock_t sock;
+    uint32_t ip;
+#ifdef _WIN32
+    nx_usb_t *usb;
+#endif
+} link_t;
+static GMutex link_lock;
+static link_t cur = { .sock = IM_BAD_SOCK };
 
 static gint64 now_ns(void) { return g_get_monotonic_time() * 1000; }
 static uint32_t le32(const uint8_t *b) { return b[0] | (b[1] << 8) | (b[2] << 16) | ((uint32_t) b[3] << 24); }
 static uint16_t le16(const uint8_t *b) { return (uint16_t) (b[0] | (b[1] << 8)); }
 
+static int link_read(const link_t *l, void *buf, size_t len, bool idle_ok, int timeout_ms) {
+#ifdef _WIN32
+    if (l->usb) return nx_usb_read_full(l->usb, buf, len, idle_ok, timeout_ms, im_live_stopping);
+#endif
+    return im_net_read_full(l->sock, buf, len, idle_ok, timeout_ms, im_live_stopping);
+}
+
+static bool on_usb(const link_t *l) {
+#ifdef _WIN32
+    return l->usb != NULL;
+#else
+    (void) l;
+    return false;
+#endif
+}
+
+/* part of the stream was lost on the way (only the cable: TCP ends the connection instead) */
+static bool link_lost(const link_t *l) {
+#ifdef _WIN32
+    return l->usb && nx_usb_lost(l->usb);
+#else
+    (void) l;
+    return false;
+#endif
+}
+
+static void link_close(link_t *l) {
+#ifdef _WIN32
+    nx_usb_close(l->usb);
+#endif
+    if (l->sock != IM_BAD_SOCK) im_sock_close(l->sock);
+}
+
 /* ------------------------------------------------------------------ finding the console */
+
+#ifdef _WIN32
+/* the cable, if there is one; what stands in the way is reported when it changes */
+static bool find_usb(link_t *l) {
+    static nx_usb_state_t told = NX_USB_OPEN;
+    static int same = 0;
+    nx_usb_state_t state;
+    l->usb = nx_usb_open(&state);
+    same = state == told ? same + 1 : 0;
+    told = state;
+    if (l->usb) return true;
+    /* a console that has just been plugged in is "busy" for a moment */
+    if (same == (state == NX_USB_BUSY ? 3 : 0) && (state != NX_USB_ABSENT || !by_net))
+        im_live_report("@@NXSEARCH usb %s", state == NX_USB_NO_DRIVER ? "driver" : state == NX_USB_WEBCAM ? "webcam"
+                                            : state == NX_USB_BUSY ? "busy" : "none");
+    return false;
+}
+#else
+static bool find_usb(link_t *l) { (void) l; return false; }
+#endif
 
 /* Many Wi-Fi routers drop broadcasts between wireless devices, so the beacon may never arrive:
  * try every address of each local /24 (the PC's own hotspot included). */
@@ -152,8 +220,9 @@ static bool parse_ip_port(const char *s, uint32_t *ip, uint16_t *port) {
     return true;
 }
 
-/* finds and connects to the console; blocks until connected or stopping */
-static im_sock_t find_console(uint32_t *ip_out) {
+/* one look on the network */
+static im_sock_t find_on_network(uint32_t *ip_out) {
+    const char *target = net_target;
     bool automatic = !strncmp(target, "auto", 4);
     uint32_t hint = 0, ip = 0;
     uint16_t hint_port = NX_PORT, port = NX_PORT;
@@ -162,50 +231,65 @@ static im_sock_t find_console(uint32_t *ip_out) {
     } else if (!parse_ip_port(target, &hint, &hint_port)) {
         im_live_log(LOGGER_ERR, "invalid address \"%s\"", target);
         im_live_report("@@NXSEARCH invalid %s", target);
+        by_net = false;                       /* it will not get better: only the cable is left, if anything */
         return IM_BAD_SOCK;
     }
-    while (!im_live_stopping()) {
-        char a[32];
-        if (hint) {
-            im_net_ip_str(hint, a, sizeof a);
-            im_live_report("@@NXSEARCH connect %s", a);
-            im_sock_t s = im_net_connect_any(&hint, 1, hint_port, automatic ? 800 : 1500, NULL, im_live_stopping);
-            if (s != IM_BAD_SOCK) { *ip_out = hint; return s; }
-        }
-        if (!automatic) {
-            /* fixed address: try again every 2 s */
-            im_live_sleep_ms(2000);
-            continue;
-        }
-        im_live_report("@@NXSEARCH beacon");
-        if (wait_beacon(2500, &ip, &port)) {
-            im_net_ip_str(ip, a, sizeof a);
-            im_live_report("@@NXSEARCH connect %s", a);
-            im_sock_t s = im_net_connect_any(&ip, 1, port, 1500, NULL, im_live_stopping);
-            if (s != IM_BAD_SOCK) { *ip_out = ip; return s; }
-        }
-        im_sock_t s = scan_subnets(&ip);
+    char a[32];
+    if (hint) {
+        im_net_ip_str(hint, a, sizeof a);
+        im_live_report("@@NXSEARCH connect %s", a);
+        im_sock_t s = im_net_connect_any(&hint, 1, hint_port, automatic ? 800 : 1500, NULL, im_live_stopping);
+        if (s != IM_BAD_SOCK) { *ip_out = hint; return s; }
+    }
+    if (!automatic) {
+        im_live_sleep_ms(by_usb ? 500 : 2000);   /* fixed address: again soon */
+        return IM_BAD_SOCK;
+    }
+    im_live_report("@@NXSEARCH beacon");
+    if (wait_beacon(2500, &ip, &port)) {
+        im_net_ip_str(ip, a, sizeof a);
+        im_live_report("@@NXSEARCH connect %s", a);
+        im_sock_t s = im_net_connect_any(&ip, 1, port, 1500, NULL, im_live_stopping);
         if (s != IM_BAD_SOCK) { *ip_out = ip; return s; }
     }
-    return IM_BAD_SOCK;
+    return scan_subnets(ip_out);
 }
 
-static void nx_request_keyframe(void) {
-    g_mutex_lock(&sock_lock);
-    if (cur_sock != IM_BAD_SOCK) im_net_send_full(cur_sock, "SFTK", 4);
-    g_mutex_unlock(&sock_lock);
+/* finds and connects to the console; blocks until connected, stopping, or there is nowhere left to look */
+static bool find_console(link_t *l) {
+    while (!im_live_stopping() && (by_usb || by_net)) {
+        memset(l, 0, sizeof *l);
+        l->sock = IM_BAD_SOCK;
+        if (by_usb && find_usb(l)) return true;
+        if (by_net) {
+            l->sock = find_on_network(&l->ip);
+            if (l->sock != IM_BAD_SOCK) return true;
+        } else {
+            im_live_sleep_ms(500);
+        }
+    }
+    return false;
 }
 
-static void nx_request_report(void) {
-    g_mutex_lock(&sock_lock);
-    if (cur_sock != IM_BAD_SOCK) im_net_send_full(cur_sock, "SFTG", 4);
-    g_mutex_unlock(&sock_lock);
+static void send_message(const char *four) {
+    g_mutex_lock(&link_lock);
+#ifdef _WIN32
+    if (cur.usb) nx_usb_send(cur.usb, four, 4);
+#endif
+    if (cur.sock != IM_BAD_SOCK) im_net_send_full(cur.sock, four, 4);
+    g_mutex_unlock(&link_lock);
 }
+
+static void nx_request_keyframe(void) { send_message("SFTK"); }
+static void nx_request_report(void) { send_message("SFTG"); }
 
 static void nx_interrupt(void) {
-    g_mutex_lock(&sock_lock);
-    if (cur_sock != IM_BAD_SOCK) shutdown(cur_sock, 2);
-    g_mutex_unlock(&sock_lock);
+    g_mutex_lock(&link_lock);
+#ifdef _WIN32
+    if (cur.usb) nx_usb_interrupt(cur.usb);
+#endif
+    if (cur.sock != IM_BAD_SOCK) shutdown(cur.sock, 2);
+    g_mutex_unlock(&link_lock);
 }
 
 /* ------------------------------------------------------------------ session */
@@ -258,10 +342,11 @@ static void handle_report(char *text) {
 }
 
 /* Reads packets until the connection ends. false = whoever answered never spoke like a console. */
-static bool session(im_sock_t s, const char *ip) {
+static bool session(const link_t *link, const char *where) {
     static uint8_t *buf = NULL;
     static uint32_t cap = 0;
     bool have_key = false, confirmed = false;
+    const bool usb = on_usb(link);
     gint64 connected = now_ns(), last_key_req = connected;
     char last_status[256] = "";
     GString *report = g_string_new(NULL);
@@ -269,22 +354,23 @@ static bool session(im_sock_t s, const char *ip) {
     while (!im_live_stopping()) {
         uint8_t h[32];
         /* Until the first valid header this is just some machine with port 9950 open (the scan tries the whole
-         * network): it gets 15 s to speak. A real console then may stay silent as long as it likes. */
-        int r = im_net_read_full(s, h, sizeof h, confirmed, confirmed ? READ_TIMEOUT_MS : 15000, im_live_stopping);
+         * network): it gets 15 s to speak. A real console then may stay silent as long as it likes; on the cable
+         * there is no doubt who it is. */
+        int r = link_read(link, h, sizeof h, confirmed || usb, confirmed ? READ_TIMEOUT_MS : 15000);
         if (r <= 0) {
             if (r < 0) im_live_log(LOGGER_INFO, confirmed ? "incomplete packet (read timed out)"
-                                                          : "%s accepts connections but sends nothing", ip);
+                                                          : "%s accepts connections but sends nothing", where);
             break;
         }
         if (le32(h) != SFT_MAGIC) {
-            im_live_log(LOGGER_ERR, "invalid packet header from %s (not a Switch Frame Tap stream?)", ip);
+            im_live_log(LOGGER_ERR, "invalid packet header from %s (not a Switch Frame Tap stream?)", where);
             break;
         }
         if (!confirmed) {
             confirmed = true;
-            im_live_log(LOGGER_INFO, "connected to %s", ip);
-            im_live_report("@@NXFOUND %s", ip);
-            im_live_report("@@CLIENT ok|Nintendo Switch|%s", ip);
+            im_live_log(LOGGER_INFO, "connected to %s", where);
+            im_live_report("@@NXFOUND %s", usb ? "usb" : where);
+            im_live_report("@@CLIENT ok|Nintendo Switch|%s", usb ? "cavo USB" : where);
         }
         if (le16(h + 4) != 2) {
             im_live_log(LOGGER_ERR, "protocol version %u not supported (2 required)", le16(h + 4));
@@ -314,7 +400,7 @@ static bool session(im_sock_t s, const char *ip) {
             cap = n < 1024 * 1024 ? 1024 * 1024 : n;
             buf = (uint8_t *) g_realloc(buf, cap);
         }
-        r = im_net_read_full(s, buf, n, false, READ_TIMEOUT_MS, im_live_stopping);
+        r = link_read(link, buf, n, false, READ_TIMEOUT_MS);
         if (r <= 0) {
             if (r < 0) im_live_log(LOGGER_INFO, "incomplete packet (read timed out)");
             break;
@@ -341,6 +427,10 @@ static bool session(im_sock_t s, const char *ip) {
             last_status[0] = 0;
             im_live_report("@@STATUS 0||");
         }
+        if (link_lost(link)) {
+            have_key = false;                 /* what follows refers to pictures that never came */
+            last_key_req = 0;
+        }
         if (!have_key) {
             if (!(flags & F_KEY)) {
                 /* joined mid-stream: a P-frame without its keyframe would show garbage */
@@ -364,33 +454,29 @@ static bool session(im_sock_t s, const char *ip) {
 static void nx_run(void) {
     im_live_prepare_video(false);      /* always H.264 */
     while (!im_live_stopping()) {
-        uint32_t ip = 0;
-        im_sock_t s = find_console(&ip);
-        if (s == IM_BAD_SOCK) {
-            if (strncmp(target, "auto", 4) && !im_live_stopping()) {
-                uint32_t dummy;
-                uint16_t p;
-                if (!parse_ip_port(target, &dummy, &p)) break;   /* invalid address: give up */
-            }
-            continue;
+        link_t l;
+        if (!find_console(&l)) break;
+        const bool usb = on_usb(&l);
+        char a[32] = "USB";
+        if (!usb) {
+            im_net_tune_stream(l.sock);
+            im_net_ip_str(l.ip, a, sizeof a);
         }
-        im_net_tune_stream(s);
-        char a[32];
-        im_net_ip_str(ip, a, sizeof a);
-        g_mutex_lock(&sock_lock);
-        cur_sock = s;
-        g_mutex_unlock(&sock_lock);
+        g_mutex_lock(&link_lock);
+        cur = l;
+        g_mutex_unlock(&link_lock);
 
-        bool console = session(s, a);
+        bool console = session(&l, a);
 
-        g_mutex_lock(&sock_lock);
-        cur_sock = IM_BAD_SOCK;
-        g_mutex_unlock(&sock_lock);
-        im_sock_close(s);
+        g_mutex_lock(&link_lock);
+        memset(&cur, 0, sizeof cur);
+        cur.sock = IM_BAD_SOCK;
+        g_mutex_unlock(&link_lock);
+        link_close(&l);
         im_live_reset_stream();
-        if (!console) {
+        if (!console && !usb) {
             if (not_console_count == G_N_ELEMENTS(not_consoles)) not_console_count = 0;
-            if (!is_not_console(ip)) not_consoles[not_console_count++] = ip;
+            if (!is_not_console(l.ip)) not_consoles[not_console_count++] = l.ip;
         }
         if (!im_live_stopping()) {
             im_live_log(LOGGER_INFO, "disconnected");
@@ -403,6 +489,12 @@ static void nx_run(void) {
 void nx_source_run(logger_t *logger, const char *console, const im_live_options_t *options) {
     static const im_live_source_t source = { "Nintendo Switch", "nx", nx_run, nx_interrupt, nx_request_keyframe,
                                              nx_request_report };
-    target = console && *console ? console : "auto";
+    if (!console || !*console) console = "auto";
+    by_usb = !strcmp(console, "usb") || !strncmp(console, "any", 3);
+    by_net = strcmp(console, "usb") != 0;
+    /* "any:<ip>" is "auto:<ip>" and the cable */
+    static char automatic[80];
+    snprintf(automatic, sizeof automatic, "auto%s", console + (by_usb && by_net ? 3 : 0));
+    net_target = by_usb ? automatic : console;
     im_live_run(logger, options, &source);
 }

@@ -120,11 +120,11 @@ MOUSE E TASTIERA DEL PC SUL TELEFONO (F5)
 
 NINTENDO SWITCH (CONSOLE CON ATMOSPHÈRE)
   Serve una Switch con firmware modificato Atmosphère e, sulla console, il modulo
-  Switch Frame Tap oppure NXBeam (compatibile) impostato in modalità Rete.
-  1. Nell'app scegli Sorgente → "Nintendo Switch (CFW, via rete)".
-  2. Lascia vuoto "IP della Switch": l'app la trova da sola (annuncio della console, poi ricerca
-     nella rete locale; ricorda l'ultimo indirizzo). Se non la trova scrivi l'IP della console
-     (Impostazioni di sistema → Internet sulla Switch).
+  Switch Frame Tap oppure NXBeam (compatibile) impostato in modalità USB o Rete.
+  1. Nell'app scegli Sorgente → "Nintendo Switch (CFW, USB o rete)".
+  2. Lascia Collegamento su "Automatico": prova prima il cavo USB, poi la rete (annuncio della
+     console, ricerca nella rete locale, ultimo indirizzo usato). Se in rete non la trova scrivi l'IP
+     della console (Impostazioni di sistema → Internet sulla Switch).
   3. Premi "Avvia (Switch)" e avvia un gioco sulla console.
   - Video H.264 fino a 1920x1080, 60 FPS, SDR; audio 48 kHz stereo. Risoluzione, FPS, codec e
     bitrate li decide la console (impostazioni di Switch Frame Tap), quindi nell'app sono bloccati.
@@ -144,8 +144,16 @@ NINTENDO SWITCH (CONSOLE CON ATMOSPHÈRE)
     docked sizes up to 1080p". In portatile i giochi disegnano a 720p: serve ReverseNX-RT, dall'overlay
     (Ultrahand/Tesla) → ReverseNX-RT → Docked, salva per quel gioco, poi chiudilo e riaprilo.
     Quando arriva 720p il registro dice quale dei casi è.
-  - Il collegamento USB arriverà in una versione successiva: per ora solo rete (meglio 5 GHz o
-    cavo per il PC; anche la modalità diretta/hotspot del PC funziona).
+  - CAVO USB: la qualità resta sempre piena (la console la abbassa da sola soltanto in rete).
+    1. Sulla console: app Switch Frame Tap → Stream → Connection → "USB - PC viewer" (in NXBeam:
+       overlay → USB mode), poi riavvia la console.
+    2. Usa un cavo da USB-A (lato PC) a USB-C: con un cavo da USB-C a USB-C il PC può non vederla.
+       La console va tenuta fuori dal dock, che occupa la porta: per il 1080p serve ReverseNX-RT.
+    3. La prima volta l'app chiede di assegnare alla Switch il driver WinUSB, già presente in Windows:
+       rispondi Sì e accetta il permesso di amministratore. Se l'hai già fatto con Zadig, NXBeam o il
+       programma di Switch Frame Tap non serve. Tieni chiusi gli altri visualizzatori.
+    Provato con una console simulata, non ancora con una vera.
+  - RETE: meglio 5 GHz, o cavo per il PC; funziona anche la modalità diretta (hotspot del PC).
   - Attenzione: usare il firmware modificato online espone al ban di Nintendo. Usalo offline o
     con emuMMC e a tuo rischio.
 

@@ -60,6 +60,9 @@ static std::wstring Why720() {
         return L"nel dock questo gioco disegna meno di 1080p (per esempio 1600x900) e la console in quel caso scende a 720p. Rimedio " + app +
                L"Scale other docked sizes up to 1080p → acceso.";
     }
+    if (live.usb)
+        return L"con il cavo la console è in modalità portatile, e lì i giochi disegnano a 720p. Per il 1080p serve ReverseNX-RT su Docked per "
+               L"questo gioco: salva, poi chiudi e riapri il gioco (serve SaltyNX attivo).";
     if (LogSays("(the handheld picture"))
         return L"il gioco disegna l'immagine della modalità portatile: ReverseNX qui non sta avendo effetto. Mettilo su Docked per questo gioco, "
                L"salva, poi chiudi e riapri il gioco (serve SaltyNX attivo). Con la console nel dock non serve ReverseNX.";
@@ -101,7 +104,7 @@ void OnQp(double average) {
     if (coarse == 3 && !said) {
         said = true;
         AppendLog(Format(L"[Switch] la console ha abbassato la qualità (QP %.0f invece di %.0f): la rete non porta via i dati abbastanza in fretta. "
-                         L"Aiutano il cavo (adattatore LAN nel dock), il Wi-Fi a 5 GHz vicino al router e il PC collegato via cavo.", average, full));
+                         L"Con il cavo USB non succede; altrimenti aiutano un adattatore LAN nel dock e il Wi-Fi a 5 GHz vicino al router.", average, full));
     } else if (coarse == -5 && said) {
         said = false;
         AppendLog(L"[Switch] la qualità è tornata piena.");
@@ -162,7 +165,9 @@ static void Refresh() {
     const bool cap = IsDlgButtonChecked(dlg, ID_CAP) == BST_CHECKED;
     std::wstring text = Format(L"QP %d, qualità %ls: circa %.0f Mbit/s in un gioco veloce a %ls60.", qp, QualityName(qp),
                                nxcfg::Mbps(qp, !cap), cap ? L"720p" : L"1080p");
-    if (nxcfg::Mbps(qp, !cap) > 45) text += L" Di solito è troppo per il Wi-Fi della console: meglio un adattatore LAN nel dock.";
+    const bool usb = live.usb || g.nxLink == NX_USB;
+    if (nxcfg::Mbps(qp, !cap) > (usb ? 260 : 45))
+        text += usb ? L" È vicino al limite del cavo USB." : L" Di solito è troppo per il Wi-Fi della console: meglio il cavo USB, o un adattatore LAN nel dock.";
     Update(ID_QP_TEXT, text);
     EnableWindow(GetDlgItem(dlg, ID_SCALE), !cap);
 }

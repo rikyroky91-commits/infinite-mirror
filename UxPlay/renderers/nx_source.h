@@ -2,7 +2,7 @@
  * Infinite Mirror - Nintendo Switch source.
  *
  * Receives the stream of the Switch Frame Tap sysmodule (also shipped by NXBeam) for
- * Atmosphere-modded consoles, over the network, and plays it with the same video renderer
+ * Atmosphere-modded consoles, over the network or a USB cable, and plays it with the same video renderer
  * used for AirPlay. Written from the published wire format ("SFTR" v2); no code of those
  * projects is included.
  *
@@ -20,7 +20,8 @@ extern "C" {
 
 #include "im_live.h"
 
-/* console: "auto", "auto:<last ip>", "<ip>" or "<ip>:<port>". Runs until the video window is closed or
+/* console: on the network "auto", "auto:<last ip>", "<ip>" or "<ip>:<port>"; "usb" on the cable; "any" or
+ * "any:<last ip>" wherever it is. Runs until the video window is closed or
  * im_live_quit(). The video renderer must already be initialised and started (H.264 only). */
 void nx_source_run(logger_t *logger, const char *console, const im_live_options_t *options);
 

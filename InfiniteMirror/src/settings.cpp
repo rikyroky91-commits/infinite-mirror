@@ -25,6 +25,7 @@ template <class Num, class Flag, class Text> static void ForEach(Num num, Flag f
     flag(L"audio", g.audio);
     flag(L"input", g.input);
     num(L"source", g.source, 0, 2);
+    num(L"nxLink", g.nxLink, 0, 2);
     text(L"nxIp", g.nxIp);
     text(L"nxLast", g.nxLast);
     text(L"androidDevice", g.androidDevice);

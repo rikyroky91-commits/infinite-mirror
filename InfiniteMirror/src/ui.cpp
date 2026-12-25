@@ -25,6 +25,7 @@ void ReadUi() {
     g.audio = Checked(CTL_AUDIO);
     g.input = Checked(CTL_INPUT);
     g.source = ComboSel(CTL_SOURCE);
+    g.nxLink = ComboSel(CTL_NX_LINK);
     g.nxIp = Trim(GetText(CTL_NXIP));
     g.androidMode = ComboSel(CTL_ANDROID_MODE);
 }
@@ -47,6 +48,7 @@ void UpdateDependentControls() {
     for (int id : { CTL_UPSCALE, CTL_FRAMEGEN, CTL_NEURAL }) Enable(id, idle && d3d12 && !Checked(CTL_HDR));
     // the Switch chooses resolution, frame rate and codec itself (720p/1080p, up to 60 fps, H.264)
     for (int id : { CTL_RES, CTL_FPS, CTL_CODEC }) Enable(id, idle && !nx);
+    Enable(CTL_NXIP, idle && ComboSel(CTL_NX_LINK) != NX_USB);
     Enable(CTL_INPUT, !nx);                    // also while running, like F5
     const bool smooth = ComboSel(CTL_LATENCY) == LAT_SMOOTH;
     Enable(CTL_BUFFER, idle && smooth);
@@ -77,17 +79,17 @@ static void ApplySourceUi() {
     g.source = ComboSel(CTL_SOURCE);
     const bool ios = g.source == SRC_IPHONE, nx = IsSwitch(), droid = IsAndroid();
     HotspotSourceChanged();
-    SetText(CTL_LBL_NAME, nx ? L"IP della Switch" : droid ? L"Telefono" : L"Nome sull'iPhone");
+    SetText(CTL_LBL_NAME, nx ? L"Collegamento" : droid ? L"Telefono" : L"Nome sull'iPhone");
     for (int id : { CTL_NAME, CTL_PIN_CHECK, CTL_PIN }) Show(id, ios);
-    for (int id : { CTL_NXIP, CTL_NX_HINT, CTL_NX_QUALITY }) Show(id, nx);
+    for (int id : { CTL_NX_LINK, CTL_NXIP, CTL_NX_HINT, CTL_NX_QUALITY }) Show(id, nx);
     for (int id : { CTL_PHONE, CTL_PHONES, CTL_LBL_MODE, CTL_ANDROID_MODE }) Show(id, droid);
     SetText(CTL_LBL_GAP, nx ? L"Switch" : droid ? L"Android→PC" : L"iPhone→PC");
     SetText(CTL_BITRATE_NOTE, nx ? L"Qui vedi bitrate e qualità reali. Li decide la console: si cambiano con il pulsante Qualità e 1080p…"
                             : droid ? L"Bitrate scelto in base a risoluzione e FPS. Con lo schermo fermo Android non invia niente."
                                     : L"Il bitrate lo decide l'iPhone (in base a risoluzione, FPS e rete): qui vedi quello reale.");
     std::wstring help = nx ?
-        L"Sulla Switch: Switch Frame Tap (o NXBeam) con Connessione: Rete, stessa rete del PC o modalità diretta. "
-        L"Avvia un gioco. Immagine a 720p o sgranata: pulsante Qualità e 1080p…" : droid ?
+        L"Sulla Switch, in Switch Frame Tap o NXBeam, scegli USB (cavo da USB-A a USB-C, console fuori dal dock: qualità "
+        L"sempre piena) o Rete, riavvia la console e apri un gioco. Immagine a 720p: Qualità e 1080p…" : droid ?
         L"La prima volta: pulsante Telefoni…, per il cavo USB o per abbinare il telefono senza cavo. "
         L"\"Desktop wireless\" apre DeX su uno schermo a parte: il telefono resta libero." :
         L"Sull'iPhone: Centro di Controllo → Duplica schermo → scegli il nome. Stessa rete o modalità diretta. "
@@ -100,7 +102,7 @@ static void ApplySourceUi() {
 
 void SetSettingsEnabled(bool enable) {
     // aspect, on-screen statistics and mouse and keyboard stay changeable while running
-    for (int id : { CTL_SOURCE, CTL_NAME, CTL_NXIP, CTL_PHONES, CTL_ANDROID_MODE, CTL_PIN_CHECK, CTL_PIN, CTL_RES, CTL_FPS, CTL_CODEC,
+    for (int id : { CTL_SOURCE, CTL_NAME, CTL_NX_LINK, CTL_NXIP, CTL_PHONES, CTL_ANDROID_MODE, CTL_PIN_CHECK, CTL_PIN, CTL_RES, CTL_FPS, CTL_CODEC,
                     CTL_ENGINE, CTL_HDR, CTL_UPSCALE, CTL_FRAMEGEN, CTL_NEURAL, CTL_LATENCY, CTL_BUFFER, CTL_AUDIO, CTL_START })
         Enable(id, enable);
     Enable(CTL_STOP, !enable);
@@ -197,11 +199,13 @@ void BuildUi() {
     // --- receiver
     Group(L"Ricevitore", L, 8, W, 146);
     Label(L"Sorgente", L + 12, 30, 110);
-    Combo(CTL_SOURCE, F, 28, 230, { L"iPhone / iPad (AirPlay)", L"Nintendo Switch (CFW, via rete)", L"Android / Samsung DeX" });
+    Combo(CTL_SOURCE, F, 28, 230, { L"iPhone / iPad (AirPlay)", L"Nintendo Switch (CFW, USB o rete)", L"Android / Samsung DeX" });
     Label(L"Nome sull'iPhone", L + 12, 60, 110, CTL_LBL_NAME);
     Make(L"EDIT", g.name.c_str(), ES_AUTOHSCROLL | WS_TABSTOP, F, 58, 230, 24, CTL_NAME, WS_EX_CLIENTEDGE);
-    Make(L"EDIT", g.nxIp.c_str(), ES_AUTOHSCROLL | WS_TABSTOP, F, 58, 230, 24, CTL_NXIP, WS_EX_CLIENTEDGE);
-    SendDlgItemMessageW(hMain, CTL_NXIP, EM_SETCUEBANNER, TRUE, (LPARAM)L"automatico (lascia vuoto)");
+    Combo(CTL_NX_LINK, F, 58, 108, { L"Automatico", L"Cavo USB", L"Rete" });
+    ComboSet(CTL_NX_LINK, g.nxLink);
+    Make(L"EDIT", g.nxIp.c_str(), ES_AUTOHSCROLL | WS_TABSTOP, F + 114, 58, 116, 24, CTL_NXIP, WS_EX_CLIENTEDGE);
+    SendDlgItemMessageW(hMain, CTL_NXIP, EM_SETCUEBANNER, TRUE, (LPARAM)L"IP: lo cerca lui");
     Make(L"STATIC", L"", SS_LEFT | SS_ENDELLIPSIS, F, 62, 138, 20, CTL_PHONE);
     Button(L"Telefoni…", F + 142, 57, 88, 26, CTL_PHONES);
     Box(L"Richiedi PIN", L + 12, 92, 110, CTL_PIN_CHECK);

@@ -57,9 +57,10 @@ add_library( renderers
              im_net.c
              nx_source.c )
 
-# Android source: scrcpy's server through adb.exe
+# Android source: scrcpy's server through adb.exe. Nintendo Switch on a USB cable: WinUSB
 if ( WIN32 )
-  target_sources( renderers PRIVATE adb_client.c scrcpy_proto.c android_source.c )
+  target_sources( renderers PRIVATE adb_client.c scrcpy_proto.c android_source.c nx_usb.c )
+  target_link_libraries( renderers PUBLIC winusb setupapi cfgmgr32 ole32 )
 endif()
 
 target_link_libraries ( renderers PUBLIC airplay )

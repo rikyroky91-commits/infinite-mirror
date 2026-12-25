@@ -23,13 +23,14 @@ ninja -C "$UXPLAY_BUILD"
 echo "== build GUI"
 mkdir -p obj
 windres --use-temp-file src/app.rc -O coff -o obj/app.res
-SRC="main ui settings receiver reports overlay network hotspot firewall android dlss switch util"
+SRC="main ui settings receiver reports overlay network hotspot firewall android dlss switch usbdriver util"
 for f in $SRC; do
     g++ -O2 -std=c++17 -Wall -Wextra -Wno-missing-field-initializers -Wno-cast-function-type -municode -c "src/$f.cpp" -o "obj/$f.o" &
 done
 for job in $(jobs -p); do wait "$job"; done
 g++ -municode -mwindows -static -static-libgcc -static-libstdc++ $(printf 'obj/%s.o ' $SRC) obj/app.res -o obj/InfiniteMirror.exe \
-    -lcomctl32 -lshell32 -lole32 -loleaut32 -luuid -lws2_32 -liphlpapi -lwlanapi -ldxgi -lcomdlg32 -lversion -lwintrust -lcrypt32
+    -lcomctl32 -lshell32 -lole32 -loleaut32 -luuid -lws2_32 -liphlpapi -lwlanapi -ldxgi -lcomdlg32 -lversion -lwintrust -lcrypt32 \
+    -lsetupapi -lnewdev
 
 g++ -std=c++17 -Wall -Wextra tests/test_nx_config.cpp -static -o obj/test_nx_config.exe
 obj/test_nx_config.exe

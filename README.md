@@ -75,6 +75,7 @@ Un video 1080p60 a 190 Mbit/s con RTX a 4K e frame generation insieme va a 59 �
 - Riceve lo stream di **[Switch Frame Tap](https://github.com/TomasUribe/switch-frame-tap)** (protocollo SFTR v2, compatibile anche con **NXBeam**): H.264 fino a 1080p60 più audio 48 kHz, con le modalità Ultra / Sincronizzata / Fluida.
 - Si riconnette da sola, segue i cambi di risoluzione (dock ↔ portatile) e chiede subito un fotogramma chiave per partire in circa un secondo.
 - Nel pannello Stato la riga **Switch** mostra il ritardo console→PC.
+- **Cavo USB o rete**: in *Automatico* prova prima il cavo, poi la rete. **Con il cavo la qualità resta sempre piena**, perché il modulo la abbassa da solo soltanto in rete. Serve un cavo da **USB-A a USB-C** e la console fuori dal dock; la prima volta l'app assegna alla Switch il driver WinUSB, già presente in Windows, dopo la tua conferma.
 - **Qualità vera, non solo bitrate**: l'app legge da ogni fotogramma quanto è compresso (**QP**, più basso è meglio) e lo mostra. Il modulo lavora a QP fisso e **lo alza da solo quando la rete non regge**: se succede, il registro lo dice.
 - **Qualità e 1080p…**: il pulsante legge le impostazioni della console (Switch Frame Tap 0.7.24 o successivo), spiega **perché il video è a 720p** e scrive sulla scheda SD il QP scelto (da 10 a 40: è il "bitrate manuale"), il massimo di 1080p e `scale_to_1080`.
 - **1080p**: nel dock è automatico per i giochi che disegnano a 1080p. Quelli che si fermano prima (per esempio a 1600x900) arrivano a 720p finché non accendi *Scale other docked sizes up to 1080p* in Switch Frame Tap → Picture. In portatile serve [ReverseNX-RT](https://github.com/masagrator/ReverseNX-RT) su *Docked*, poi va riavviato il gioco.
@@ -105,7 +106,8 @@ I valori dipendono da iPhone, rete e PC: l'app li mostra per la tua configurazio
 - **Il bitrate lo sceglie l'iPhone.** Nessun ricevitore AirPlay può imporlo: Infinite Mirror ti mostra quello reale.
 - **L'HDR dipende dall'iPhone.** Nella duplicazione dello schermo l'iPhone di solito invia SDR verso ricevitori che non sono Apple TV: il percorso a 10 bit è pronto, e la riga *HDR* ti dice cosa arriva.
 - **Il collegamento peer-to-peer di Apple (AWDL) esiste solo sui dispositivi Apple.** La modalità diretta usa l'hotspot di Windows, che è l'equivalente più vicino.
-- **Switch: niente USB per ora, massimo 1080p, solo H.264 e SDR.** Lo decide il modulo sulla console, che non accetta dal PC né un altro codec né un altro bitrate: per questo la qualità si cambia nel suo file. L'USB è previsto in una versione successiva.
+- **Switch: massimo 1080p, solo H.264 e SDR.** Lo decide il modulo sulla console, che non accetta dal PC né un altro codec né un altro bitrate: per questo la qualità si cambia nel suo file.
+- **Switch via USB: solo in portatile**, perché nel dock la porta è occupata; per il 1080p serve ReverseNX-RT. Il collegamento via cavo è provato con una console simulata, **non ancora con una vera**.
 - **Nessun upscaling recupera un video troppo compresso.** Prima viene la qualità alla sorgente (QP basso, 1080p, rete buona), poi RTX o FSR. DLSS 5 su un video compresso può anche peggiorare.
 - **La frame generation aggiunge ritardo**: circa un fotogramma reale (≈33 ms a 30 FPS). Rende il movimento più fluido, ma non più reattivo. I fotogrammi generati possono mostrare piccoli difetti nei movimenti rapidi.
 - **DLSS 5 è fatto per i giochi, non per i video**, e ufficialmente solo per le RTX 50. Su altre schede servono file modificati da altri: eseguono codice sul tuo PC e Infinite Mirror non può controllarli. Il motore è stato verificato con un file di prova, non con quelli che circolano in rete.
@@ -125,7 +127,7 @@ I valori dipendono da iPhone, rete e PC: l'app li mostra per la tua configurazio
 
 Requisiti: Windows 10/11 a 64 bit, iPhone o iPad con iOS recente, stessa rete Wi-Fi oppure modalità diretta (serve una scheda Wi-Fi nel PC).
 
-**Nintendo Switch:** console con [Atmosphère](https://github.com/Atmosphere-NX/Atmosphere) e Switch Frame Tap (o NXBeam) in modalità Rete. Nell'app scegli *Sorgente → Nintendo Switch (CFW, via rete)*, premi **Avvia (Switch)** e avvia un gioco.
+**Nintendo Switch:** console con [Atmosphère](https://github.com/Atmosphere-NX/Atmosphere) e Switch Frame Tap (o NXBeam) in modalità USB o Rete. Nell'app scegli *Sorgente → Nintendo Switch (CFW, USB o rete)*, premi **Avvia (Switch)** e avvia un gioco.
 
 ## Compilare
 
@@ -147,7 +149,7 @@ Il risultato è la cartella portatile `InfiniteMirror/dist/InfiniteMirror`, che 
 InfiniteMirror/src/         app Windows (Win32, C++): app.h elenca le parti
 UxPlay/                     nucleo: UxPlay 1.74 (AirPlay) con le modifiche di Infinite Mirror
   renderers/im_live.c         parte comune alle sorgenti non AirPlay (tempi, audio, statistiche)
-  renderers/nx_source.c       Nintendo Switch
+  renderers/nx_source.c       Nintendo Switch (nx_usb.c: cavo USB)
   renderers/android_source.c  Android (adb_client.c, scrcpy_proto.c)
   renderers/im_sink.cpp       finestra video: im_window (finestra e input), im_present (disegno),
                               im_rtxvsr / im_fsr1 (upscaling), im_motion / im_framegen (frame generation),
@@ -188,7 +190,7 @@ GPL-3.0, vedi [LICENSE](LICENSE).
 - a *direct mode* through the PC's own Wi-Fi hotspot;
 - GPU-only H.265 decoding up to 4K, with an end-to-end 10-bit HDR10 path;
 - an on-screen stats overlay, full screen, and fit/fill/stretch modes;
-- a Nintendo Switch source (Atmosphère + Switch Frame Tap / NXBeam, network mode) with auto-discovery;
+- a Nintendo Switch source (Atmosphère + Switch Frame Tap / NXBeam) over a USB cable or the network, with auto-discovery;
 - an Android source over USB or Wi-Fi (scrcpy's unmodified server), including a wireless desktop on a separate display (Samsung DeX on Android 17);
 - the PC's mouse and keyboard on Android, and on the iPhone as a Bluetooth keyboard and mouse (experimental);
 - its own Direct3D 12 video window with RTX Video Super Resolution or FSR 1 upscaling, and x2 frame generation driven by the GPU's hardware motion search;

@@ -6,7 +6,7 @@
 //   overlay.cpp    video window: fit, statistics, shortcuts
 //   network.cpp    Wi-Fi / cable diagnostics          hotspot.cpp   direct mode      firewall.cpp
 //   android.cpp    choosing and pairing phones        dlss.cpp      DLSS 5 file and test
-//   switch.cpp     picture quality of the Switch
+//   switch.cpp     picture quality of the Switch      usbdriver.cpp   its USB driver
 //
 // Everything runs on the main window's thread; other threads only post messages (WM_APP_*) to it.
 #pragma once
@@ -37,7 +37,7 @@ enum {
     CTL_SOURCE, CTL_NXIP, CTL_LBL_NAME, CTL_NX_HINT, CTL_LBL_GAP, CTL_BITRATE_NOTE, CTL_HELP,
     CTL_UPSCALE, CTL_FRAMEGEN, CTL_NEURAL, CTL_DLSS,
     CTL_INPUT, CTL_PHONE, CTL_PHONES, CTL_LBL_MODE, CTL_ANDROID_MODE,
-    CTL_NX_QUALITY
+    CTL_NX_QUALITY, CTL_NX_LINK
 };
 enum {
     WM_APP_LINE = WM_APP + 1,      // lp = new std::string: one line from the receiver
@@ -51,6 +51,7 @@ enum { SRC_IPHONE, SRC_SWITCH, SRC_ANDROID };
 enum { LAT_ULTRA, LAT_SYNCED, LAT_SMOOTH };
 enum { ENGINE_D3D12, ENGINE_D3D11, ENGINE_CPU };
 
+enum { NX_ANY = 0, NX_USB = 1, NX_NETWORK = 2 };       // how the Switch is connected
 struct Settings {
     std::wstring name = L"Infinite Mirror";
     bool usePin = false;
@@ -74,6 +75,7 @@ struct Settings {
     bool audio = true;
     bool input = false;           // the PC's mouse and keyboard control the phone
     int source = SRC_IPHONE;
+    int nxLink = NX_ANY;
     std::wstring nxIp;            // Switch address typed by the user; empty = find it automatically
     std::wstring nxLast;          // address where the Switch was found last time (tried first)
     std::wstring androidDevice;   // phone chosen by the user; empty = the first one found
@@ -154,6 +156,7 @@ bool OwnSink();                                // the running receiver uses our 
 struct Live {                                  // state of the running receiver, reset at every start and disconnection
     int videoW = 0, videoH = 0;                // size of the stream
     bool connected = false;                    // Android: a phone is there
+    bool usb = false;                          // Switch: on the cable
     bool hidConnected = false;                 // iPhone: it uses our Bluetooth keyboard and mouse
     bool fgActive = false;
     int fgOut = 0;                             // frames shown per second while generating (0 = not measured)
@@ -215,6 +218,10 @@ void OnQp(double average);                     // "@@QP": how coarsely the pictu
 std::wstring QpText();                         // "  ·  qualità alta (QP 22)", "" = unknown
 void OnReport(const char *setting, const char *logLine);  // "@@NXINI", "@@NXLOG"; both null = the end
 }
+
+// ---- usbdriver.cpp
+HRESULT InstallSwitchDriver();                 // needs elevation
+void OfferSwitchDriver();
 
 // ---- dlss.cpp
 namespace dlss {

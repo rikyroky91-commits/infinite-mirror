@@ -33,8 +33,9 @@ static std::wstring BuildArgs() {
 
     bool h265 = false;
     if (IsSwitch()) {
-        // the Switch is found by its broadcast or a scan of the local network; the last address is tried first
-        add({ L"-nx", !g.nxIp.empty() ? g.nxIp : g.nxLast.empty() ? L"auto" : L"auto:" + g.nxLast });
+        // on the network it is found by its broadcast or a scan; the last address is tried first
+        const std::wstring last = !g.nxIp.empty() ? g.nxIp : g.nxLast, first = last.empty() ? L"" : L":" + last;
+        add({ L"-nx", g.nxLink == NX_USB ? L"usb" : g.nxLink == NX_ANY ? L"any" + first : !g.nxIp.empty() ? g.nxIp : L"auto" + first });
     } else {
         const ResOption &r = kRes[g.res];
         const std::wstring fps = g.fps == 0 ? L"30" : L"60";

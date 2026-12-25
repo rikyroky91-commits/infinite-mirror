@@ -463,10 +463,10 @@ index 648ee01..e39b6b9 100644
          }
  
 diff --git a/renderers/CMakeLists.txt b/renderers/CMakeLists.txt
-index 01a4eed..672fbc6 100644
+index 01a4eed..613a5d2 100644
 --- a/renderers/CMakeLists.txt
 +++ b/renderers/CMakeLists.txt
-@@ -49,10 +49,42 @@ add_library( renderers
+@@ -49,10 +49,43 @@ add_library( renderers
               STATIC
               audio_renderer.c
               video_renderer.c
@@ -479,9 +479,10 @@ index 01a4eed..672fbc6 100644
 +             im_net.c
 +             nx_source.c )
 +
-+# Android source: scrcpy's server through adb.exe
++# Android source: scrcpy's server through adb.exe. Nintendo Switch on a USB cable: WinUSB
 +if ( WIN32 )
-+  target_sources( renderers PRIVATE adb_client.c scrcpy_proto.c android_source.c )
++  target_sources( renderers PRIVATE adb_client.c scrcpy_proto.c android_source.c nx_usb.c )
++  target_link_libraries( renderers PUBLIC winusb setupapi cfgmgr32 ole32 )
 +endif()
  
  target_link_libraries ( renderers PUBLIC airplay )
@@ -7515,12 +7516,14 @@ index 0000000..82a1374
 +#endif
 diff --git b/renderers/nx_source.c b/renderers/nx_source.c
 new file mode 100644
-index 0000000..104d00c
+index 0000000..6cbfbfe
 --- /dev/null
 +++ b/renderers/nx_source.c
-@@ -0,0 +1,408 @@
+@@ -0,0 +1,500 @@
 +/*
 + * Infinite Mirror - Nintendo Switch source (see nx_source.h).
++ *
++ * Two ways to the console, chosen in its own settings: the network, or a USB cable (nx_usb.c).
 + *
 + * Wire format ("SFTR" v2, little-endian), as published by Switch Frame Tap:
 + *   TCP 9950 on the console, one viewer at a time; the console also broadcasts
@@ -7548,6 +7551,9 @@ index 0000000..104d00c
 +#include <glib.h>
 +#include "im_live.h"
 +#include "nx_source.h"
++#ifdef _WIN32
++#include "nx_usb.h"
++#endif
 +
 +#define SFT_MAGIC     0x52544653u   /* "SFTR" */
 +#define F_VIDEO       2
@@ -7567,15 +7573,78 @@ index 0000000..104d00c
 +#define MS            1000000LL     /* ns */
 +#define READ_TIMEOUT_MS 5000        /* a packet that has begun must be complete within this time */
 +
-+static const char *target = "auto";
-+static GMutex sock_lock;
-+static im_sock_t cur_sock = IM_BAD_SOCK;
++static bool by_usb, by_net;           /* where to look for the console */
++static const char *net_target;        /* "auto", "auto:<ip>" or an address */
++
++/* the connection: a socket, or the cable */
++typedef struct {
++    im_sock_t sock;
++    uint32_t ip;
++#ifdef _WIN32
++    nx_usb_t *usb;
++#endif
++} link_t;
++static GMutex link_lock;
++static link_t cur = { .sock = IM_BAD_SOCK };
 +
 +static gint64 now_ns(void) { return g_get_monotonic_time() * 1000; }
 +static uint32_t le32(const uint8_t *b) { return b[0] | (b[1] << 8) | (b[2] << 16) | ((uint32_t) b[3] << 24); }
 +static uint16_t le16(const uint8_t *b) { return (uint16_t) (b[0] | (b[1] << 8)); }
 +
++static int link_read(const link_t *l, void *buf, size_t len, bool idle_ok, int timeout_ms) {
++#ifdef _WIN32
++    if (l->usb) return nx_usb_read_full(l->usb, buf, len, idle_ok, timeout_ms, im_live_stopping);
++#endif
++    return im_net_read_full(l->sock, buf, len, idle_ok, timeout_ms, im_live_stopping);
++}
++
++static bool on_usb(const link_t *l) {
++#ifdef _WIN32
++    return l->usb != NULL;
++#else
++    (void) l;
++    return false;
++#endif
++}
++
++/* part of the stream was lost on the way (only the cable: TCP ends the connection instead) */
++static bool link_lost(const link_t *l) {
++#ifdef _WIN32
++    return l->usb && nx_usb_lost(l->usb);
++#else
++    (void) l;
++    return false;
++#endif
++}
++
++static void link_close(link_t *l) {
++#ifdef _WIN32
++    nx_usb_close(l->usb);
++#endif
++    if (l->sock != IM_BAD_SOCK) im_sock_close(l->sock);
++}
++
 +/* ------------------------------------------------------------------ finding the console */
++
++#ifdef _WIN32
++/* the cable, if there is one; what stands in the way is reported when it changes */
++static bool find_usb(link_t *l) {
++    static nx_usb_state_t told = NX_USB_OPEN;
++    static int same = 0;
++    nx_usb_state_t state;
++    l->usb = nx_usb_open(&state);
++    same = state == told ? same + 1 : 0;
++    told = state;
++    if (l->usb) return true;
++    /* a console that has just been plugged in is "busy" for a moment */
++    if (same == (state == NX_USB_BUSY ? 3 : 0) && (state != NX_USB_ABSENT || !by_net))
++        im_live_report("@@NXSEARCH usb %s", state == NX_USB_NO_DRIVER ? "driver" : state == NX_USB_WEBCAM ? "webcam"
++                                            : state == NX_USB_BUSY ? "busy" : "none");
++    return false;
++}
++#else
++static bool find_usb(link_t *l) { (void) l; return false; }
++#endif
 +
 +/* Many Wi-Fi routers drop broadcasts between wireless devices, so the beacon may never arrive:
 + * try every address of each local /24 (the PC's own hotspot included). */
@@ -7673,8 +7742,9 @@ index 0000000..104d00c
 +    return true;
 +}
 +
-+/* finds and connects to the console; blocks until connected or stopping */
-+static im_sock_t find_console(uint32_t *ip_out) {
++/* one look on the network */
++static im_sock_t find_on_network(uint32_t *ip_out) {
++    const char *target = net_target;
 +    bool automatic = !strncmp(target, "auto", 4);
 +    uint32_t hint = 0, ip = 0;
 +    uint16_t hint_port = NX_PORT, port = NX_PORT;
@@ -7683,50 +7753,65 @@ index 0000000..104d00c
 +    } else if (!parse_ip_port(target, &hint, &hint_port)) {
 +        im_live_log(LOGGER_ERR, "invalid address \"%s\"", target);
 +        im_live_report("@@NXSEARCH invalid %s", target);
++        by_net = false;                       /* it will not get better: only the cable is left, if anything */
 +        return IM_BAD_SOCK;
 +    }
-+    while (!im_live_stopping()) {
-+        char a[32];
-+        if (hint) {
-+            im_net_ip_str(hint, a, sizeof a);
-+            im_live_report("@@NXSEARCH connect %s", a);
-+            im_sock_t s = im_net_connect_any(&hint, 1, hint_port, automatic ? 800 : 1500, NULL, im_live_stopping);
-+            if (s != IM_BAD_SOCK) { *ip_out = hint; return s; }
-+        }
-+        if (!automatic) {
-+            /* fixed address: try again every 2 s */
-+            im_live_sleep_ms(2000);
-+            continue;
-+        }
-+        im_live_report("@@NXSEARCH beacon");
-+        if (wait_beacon(2500, &ip, &port)) {
-+            im_net_ip_str(ip, a, sizeof a);
-+            im_live_report("@@NXSEARCH connect %s", a);
-+            im_sock_t s = im_net_connect_any(&ip, 1, port, 1500, NULL, im_live_stopping);
-+            if (s != IM_BAD_SOCK) { *ip_out = ip; return s; }
-+        }
-+        im_sock_t s = scan_subnets(&ip);
++    char a[32];
++    if (hint) {
++        im_net_ip_str(hint, a, sizeof a);
++        im_live_report("@@NXSEARCH connect %s", a);
++        im_sock_t s = im_net_connect_any(&hint, 1, hint_port, automatic ? 800 : 1500, NULL, im_live_stopping);
++        if (s != IM_BAD_SOCK) { *ip_out = hint; return s; }
++    }
++    if (!automatic) {
++        im_live_sleep_ms(by_usb ? 500 : 2000);   /* fixed address: again soon */
++        return IM_BAD_SOCK;
++    }
++    im_live_report("@@NXSEARCH beacon");
++    if (wait_beacon(2500, &ip, &port)) {
++        im_net_ip_str(ip, a, sizeof a);
++        im_live_report("@@NXSEARCH connect %s", a);
++        im_sock_t s = im_net_connect_any(&ip, 1, port, 1500, NULL, im_live_stopping);
 +        if (s != IM_BAD_SOCK) { *ip_out = ip; return s; }
 +    }
-+    return IM_BAD_SOCK;
++    return scan_subnets(ip_out);
 +}
 +
-+static void nx_request_keyframe(void) {
-+    g_mutex_lock(&sock_lock);
-+    if (cur_sock != IM_BAD_SOCK) im_net_send_full(cur_sock, "SFTK", 4);
-+    g_mutex_unlock(&sock_lock);
++/* finds and connects to the console; blocks until connected, stopping, or there is nowhere left to look */
++static bool find_console(link_t *l) {
++    while (!im_live_stopping() && (by_usb || by_net)) {
++        memset(l, 0, sizeof *l);
++        l->sock = IM_BAD_SOCK;
++        if (by_usb && find_usb(l)) return true;
++        if (by_net) {
++            l->sock = find_on_network(&l->ip);
++            if (l->sock != IM_BAD_SOCK) return true;
++        } else {
++            im_live_sleep_ms(500);
++        }
++    }
++    return false;
 +}
 +
-+static void nx_request_report(void) {
-+    g_mutex_lock(&sock_lock);
-+    if (cur_sock != IM_BAD_SOCK) im_net_send_full(cur_sock, "SFTG", 4);
-+    g_mutex_unlock(&sock_lock);
++static void send_message(const char *four) {
++    g_mutex_lock(&link_lock);
++#ifdef _WIN32
++    if (cur.usb) nx_usb_send(cur.usb, four, 4);
++#endif
++    if (cur.sock != IM_BAD_SOCK) im_net_send_full(cur.sock, four, 4);
++    g_mutex_unlock(&link_lock);
 +}
++
++static void nx_request_keyframe(void) { send_message("SFTK"); }
++static void nx_request_report(void) { send_message("SFTG"); }
 +
 +static void nx_interrupt(void) {
-+    g_mutex_lock(&sock_lock);
-+    if (cur_sock != IM_BAD_SOCK) shutdown(cur_sock, 2);
-+    g_mutex_unlock(&sock_lock);
++    g_mutex_lock(&link_lock);
++#ifdef _WIN32
++    if (cur.usb) nx_usb_interrupt(cur.usb);
++#endif
++    if (cur.sock != IM_BAD_SOCK) shutdown(cur.sock, 2);
++    g_mutex_unlock(&link_lock);
 +}
 +
 +/* ------------------------------------------------------------------ session */
@@ -7779,10 +7864,11 @@ index 0000000..104d00c
 +}
 +
 +/* Reads packets until the connection ends. false = whoever answered never spoke like a console. */
-+static bool session(im_sock_t s, const char *ip) {
++static bool session(const link_t *link, const char *where) {
 +    static uint8_t *buf = NULL;
 +    static uint32_t cap = 0;
 +    bool have_key = false, confirmed = false;
++    const bool usb = on_usb(link);
 +    gint64 connected = now_ns(), last_key_req = connected;
 +    char last_status[256] = "";
 +    GString *report = g_string_new(NULL);
@@ -7790,22 +7876,23 @@ index 0000000..104d00c
 +    while (!im_live_stopping()) {
 +        uint8_t h[32];
 +        /* Until the first valid header this is just some machine with port 9950 open (the scan tries the whole
-+         * network): it gets 15 s to speak. A real console then may stay silent as long as it likes. */
-+        int r = im_net_read_full(s, h, sizeof h, confirmed, confirmed ? READ_TIMEOUT_MS : 15000, im_live_stopping);
++         * network): it gets 15 s to speak. A real console then may stay silent as long as it likes; on the cable
++         * there is no doubt who it is. */
++        int r = link_read(link, h, sizeof h, confirmed || usb, confirmed ? READ_TIMEOUT_MS : 15000);
 +        if (r <= 0) {
 +            if (r < 0) im_live_log(LOGGER_INFO, confirmed ? "incomplete packet (read timed out)"
-+                                                          : "%s accepts connections but sends nothing", ip);
++                                                          : "%s accepts connections but sends nothing", where);
 +            break;
 +        }
 +        if (le32(h) != SFT_MAGIC) {
-+            im_live_log(LOGGER_ERR, "invalid packet header from %s (not a Switch Frame Tap stream?)", ip);
++            im_live_log(LOGGER_ERR, "invalid packet header from %s (not a Switch Frame Tap stream?)", where);
 +            break;
 +        }
 +        if (!confirmed) {
 +            confirmed = true;
-+            im_live_log(LOGGER_INFO, "connected to %s", ip);
-+            im_live_report("@@NXFOUND %s", ip);
-+            im_live_report("@@CLIENT ok|Nintendo Switch|%s", ip);
++            im_live_log(LOGGER_INFO, "connected to %s", where);
++            im_live_report("@@NXFOUND %s", usb ? "usb" : where);
++            im_live_report("@@CLIENT ok|Nintendo Switch|%s", usb ? "cavo USB" : where);
 +        }
 +        if (le16(h + 4) != 2) {
 +            im_live_log(LOGGER_ERR, "protocol version %u not supported (2 required)", le16(h + 4));
@@ -7835,7 +7922,7 @@ index 0000000..104d00c
 +            cap = n < 1024 * 1024 ? 1024 * 1024 : n;
 +            buf = (uint8_t *) g_realloc(buf, cap);
 +        }
-+        r = im_net_read_full(s, buf, n, false, READ_TIMEOUT_MS, im_live_stopping);
++        r = link_read(link, buf, n, false, READ_TIMEOUT_MS);
 +        if (r <= 0) {
 +            if (r < 0) im_live_log(LOGGER_INFO, "incomplete packet (read timed out)");
 +            break;
@@ -7862,6 +7949,10 @@ index 0000000..104d00c
 +            last_status[0] = 0;
 +            im_live_report("@@STATUS 0||");
 +        }
++        if (link_lost(link)) {
++            have_key = false;                 /* what follows refers to pictures that never came */
++            last_key_req = 0;
++        }
 +        if (!have_key) {
 +            if (!(flags & F_KEY)) {
 +                /* joined mid-stream: a P-frame without its keyframe would show garbage */
@@ -7885,33 +7976,29 @@ index 0000000..104d00c
 +static void nx_run(void) {
 +    im_live_prepare_video(false);      /* always H.264 */
 +    while (!im_live_stopping()) {
-+        uint32_t ip = 0;
-+        im_sock_t s = find_console(&ip);
-+        if (s == IM_BAD_SOCK) {
-+            if (strncmp(target, "auto", 4) && !im_live_stopping()) {
-+                uint32_t dummy;
-+                uint16_t p;
-+                if (!parse_ip_port(target, &dummy, &p)) break;   /* invalid address: give up */
-+            }
-+            continue;
++        link_t l;
++        if (!find_console(&l)) break;
++        const bool usb = on_usb(&l);
++        char a[32] = "USB";
++        if (!usb) {
++            im_net_tune_stream(l.sock);
++            im_net_ip_str(l.ip, a, sizeof a);
 +        }
-+        im_net_tune_stream(s);
-+        char a[32];
-+        im_net_ip_str(ip, a, sizeof a);
-+        g_mutex_lock(&sock_lock);
-+        cur_sock = s;
-+        g_mutex_unlock(&sock_lock);
++        g_mutex_lock(&link_lock);
++        cur = l;
++        g_mutex_unlock(&link_lock);
 +
-+        bool console = session(s, a);
++        bool console = session(&l, a);
 +
-+        g_mutex_lock(&sock_lock);
-+        cur_sock = IM_BAD_SOCK;
-+        g_mutex_unlock(&sock_lock);
-+        im_sock_close(s);
++        g_mutex_lock(&link_lock);
++        memset(&cur, 0, sizeof cur);
++        cur.sock = IM_BAD_SOCK;
++        g_mutex_unlock(&link_lock);
++        link_close(&l);
 +        im_live_reset_stream();
-+        if (!console) {
++        if (!console && !usb) {
 +            if (not_console_count == G_N_ELEMENTS(not_consoles)) not_console_count = 0;
-+            if (!is_not_console(ip)) not_consoles[not_console_count++] = ip;
++            if (!is_not_console(l.ip)) not_consoles[not_console_count++] = l.ip;
 +        }
 +        if (!im_live_stopping()) {
 +            im_live_log(LOGGER_INFO, "disconnected");
@@ -7924,20 +8011,26 @@ index 0000000..104d00c
 +void nx_source_run(logger_t *logger, const char *console, const im_live_options_t *options) {
 +    static const im_live_source_t source = { "Nintendo Switch", "nx", nx_run, nx_interrupt, nx_request_keyframe,
 +                                             nx_request_report };
-+    target = console && *console ? console : "auto";
++    if (!console || !*console) console = "auto";
++    by_usb = !strcmp(console, "usb") || !strncmp(console, "any", 3);
++    by_net = strcmp(console, "usb") != 0;
++    /* "any:<ip>" is "auto:<ip>" and the cable */
++    static char automatic[80];
++    snprintf(automatic, sizeof automatic, "auto%s", console + (by_usb && by_net ? 3 : 0));
++    net_target = by_usb ? automatic : console;
 +    im_live_run(logger, options, &source);
 +}
 diff --git b/renderers/nx_source.h b/renderers/nx_source.h
 new file mode 100644
-index 0000000..0456d10
+index 0000000..4fa4cc4
 --- /dev/null
 +++ b/renderers/nx_source.h
-@@ -0,0 +1,31 @@
+@@ -0,0 +1,32 @@
 +/*
 + * Infinite Mirror - Nintendo Switch source.
 + *
 + * Receives the stream of the Switch Frame Tap sysmodule (also shipped by NXBeam) for
-+ * Atmosphere-modded consoles, over the network, and plays it with the same video renderer
++ * Atmosphere-modded consoles, over the network or a USB cable, and plays it with the same video renderer
 + * used for AirPlay. Written from the published wire format ("SFTR" v2); no code of those
 + * projects is included.
 + *
@@ -7955,9 +8048,427 @@ index 0000000..0456d10
 +
 +#include "im_live.h"
 +
-+/* console: "auto", "auto:<last ip>", "<ip>" or "<ip>:<port>". Runs until the video window is closed or
++/* console: on the network "auto", "auto:<last ip>", "<ip>" or "<ip>:<port>"; "usb" on the cable; "any" or
++ * "any:<last ip>" wherever it is. Runs until the video window is closed or
 + * im_live_quit(). The video renderer must already be initialised and started (H.264 only). */
 +void nx_source_run(logger_t *logger, const char *console, const im_live_options_t *options);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif
+diff --git b/renderers/nx_usb.c b/renderers/nx_usb.c
+new file mode 100644
+index 0000000..aaa4a93
+--- /dev/null
++++ b/renderers/nx_usb.c
+@@ -0,0 +1,342 @@
++/*
++ * Infinite Mirror - the Nintendo Switch on a USB cable (see nx_usb.h).
++ *
++ * This program is free software; you can redistribute it and/or modify it under the terms of
++ * the GNU General Public License as published by the Free Software Foundation; either version 3
++ * of the License, or (at your option) any later version.
++ */
++
++#include <winsock2.h>
++#include <windows.h>
++#include <setupapi.h>
++#include <cfgmgr32.h>
++#include <winusb.h>
++#include <string.h>
++#include <wchar.h>
++#include <glib.h>
++#include "nx_usb.h"
++
++#define DEVICE_ID    L"USB\\VID_1209&PID_5F1E"      /* Switch Frame Tap and NXBeam */
++#define WEBCAM_ID    L"USB\\VID_1209&PID_5F1F"      /* the same module set to be a webcam */
++#define MAGIC        0x52544653u                    /* "SFTR" */
++#define HEADER       32
++#define MAX_CONTENT  (8u * 1024 * 1024)
++#define CHUNK        (1024u * 1024)                 /* of one read; a multiple of every packet size */
++#define QUEUE        (24u * 1024 * 1024)
++#define SILENCE_MS   5000                           /* a packet that has begun must go on within this time */
++#define SEND_MS      200
++
++struct nx_usb_s {
++    HANDLE file;
++    WINUSB_INTERFACE_HANDLE dev;       /* NULL: a pipe that stands for the cable (tests) */
++    UCHAR in, out;
++    uint32_t unit;                     /* packet size of the IN endpoint */
++    OVERLAPPED rd;
++    bool reading;
++    int errors;                        /* in a row */
++    HANDLE stop;
++    GThread *thread;
++
++    GMutex lock;                       /* the queue: whole packets, one after the other */
++    GCond changed;
++    uint8_t *queue;
++    size_t head, used;
++    bool gone, interrupted;
++    gint lost;
++
++    GMutex send_lock;
++};
++
++static uint32_t le32(const uint8_t *b) { return b[0] | (b[1] << 8) | (b[2] << 16) | ((uint32_t) b[3] << 24); }
++
++/* ------------------------------------------------------------------ framing */
++
++int nx_usb_packet(nx_usb_transfer_fn transfer, void *ctx, uint32_t unit, uint8_t **buf, uint32_t *cap, bool *lost) {
++    if (*cap < HEADER + unit) {
++        *cap = CHUNK;
++        *buf = (uint8_t *) g_realloc(*buf, *cap);
++    }
++    int n = transfer(ctx, *buf, (HEADER + unit - 1) / unit * unit, 1000);
++    if (n == NX_USB_GONE) return n;
++    if (n == 0 || n == NX_USB_TIMEOUT) return 0;
++    if (n != HEADER || le32(*buf) != MAGIC) {
++        *lost = true;                  /* the rest of something that began before us: go on until a header comes */
++        return 0;
++    }
++    const uint32_t size = le32(*buf + 20);
++    if (size > MAX_CONTENT) {
++        *lost = true;
++        return 0;
++    }
++    if (*cap < HEADER + size + unit) {
++        *cap = HEADER + size + size / 2 + unit;
++        *buf = (uint8_t *) g_realloc(*buf, *cap);
++    }
++    /* Never more than the content, rounded up to whole USB packets: a transfer that fills its last packet has no
++     * visible end, and a longer read would wait for the next one. */
++    int silent = 0;
++    for (uint32_t done = 0; done < size;) {
++        uint32_t want = (size - done + unit - 1) / unit * unit;
++        if (want > CHUNK) want = CHUNK;
++        n = transfer(ctx, *buf + HEADER + done, want, 1000);
++        if (n == NX_USB_GONE) return n;
++        if (n == NX_USB_TIMEOUT) {
++            if (++silent * 1000 >= SILENCE_MS) return NX_USB_GONE;   /* open it again: that also ends this read */
++            continue;
++        }
++        if (n < 0 || (uint32_t) n > size - done || ((uint32_t) n < want && done + (uint32_t) n < size && n > 0)) {
++            *lost = true;
++            return 0;
++        }
++        done += (uint32_t) n;
++    }
++    return (int) (HEADER + size);
++}
++
++/* ------------------------------------------------------------------ the cable */
++
++static int cable_transfer(void *ctx, uint8_t *buf, uint32_t cap, int timeout_ms) {
++    nx_usb_t *u = (nx_usb_t *) ctx;
++    DWORD got = 0, err = 0;
++    if (!u->reading) {
++        ResetEvent(u->rd.hEvent);
++        BOOL ok = u->dev ? WinUsb_ReadPipe(u->dev, u->in, buf, cap, NULL, &u->rd) : ReadFile(u->file, buf, cap, NULL, &u->rd);
++        err = ok ? 0 : GetLastError();
++        u->reading = ok || err == ERROR_IO_PENDING || err == ERROR_MORE_DATA;
++    }
++    if (u->reading) {
++        HANDLE both[2] = { u->stop, u->rd.hEvent };
++        DWORD w = WaitForMultipleObjects(2, both, FALSE, (DWORD) timeout_ms);
++        if (w == WAIT_TIMEOUT) return NX_USB_TIMEOUT;
++        if (w != WAIT_OBJECT_0 + 1) return NX_USB_GONE;
++        u->reading = false;
++        BOOL ok = u->dev ? WinUsb_GetOverlappedResult(u->dev, &u->rd, &got, FALSE)
++                         : GetOverlappedResult(u->file, &u->rd, &got, FALSE);
++        err = ok ? 0 : GetLastError();
++        if (!err || err == ERROR_MORE_DATA) {
++            u->errors = 0;
++            return (int) got;
++        }
++    }
++    if (!u->dev || ++u->errors >= 8 || err == ERROR_DEVICE_NOT_CONNECTED || err == ERROR_NO_SUCH_DEVICE ||
++        err == ERROR_BAD_COMMAND || err == ERROR_FILE_NOT_FOUND) return NX_USB_GONE;
++    WinUsb_ResetPipe(u->dev, u->in);   /* a stalled endpoint stays so until it is told */
++    Sleep(5);
++    return NX_USB_ERROR;
++}
++
++static gpointer read_thread(gpointer data) {
++    nx_usb_t *u = (nx_usb_t *) data;
++    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
++    uint8_t *buf = NULL;
++    uint32_t cap = 0;
++    for (;;) {
++        bool lost = false;
++        int n = nx_usb_packet(cable_transfer, u, u->unit, &buf, &cap, &lost);
++        if (lost) g_atomic_int_set(&u->lost, 1);
++        g_mutex_lock(&u->lock);
++        if (n > 0) {
++            while (QUEUE - u->used < (size_t) n && !u->interrupted) g_cond_wait(&u->changed, &u->lock);
++            if (!u->interrupted) {
++                size_t at = (u->head + u->used) % QUEUE, first = MIN((size_t) n, QUEUE - at);
++                memcpy(u->queue + at, buf, first);
++                memcpy(u->queue, buf + first, (size_t) n - first);
++                u->used += (size_t) n;
++            }
++        }
++        if (n < 0 || u->interrupted) u->gone = true;
++        const bool end = u->gone;
++        g_cond_broadcast(&u->changed);
++        g_mutex_unlock(&u->lock);
++        if (end) break;
++    }
++    /* the buffer is the driver's until its read has ended */
++    if (u->reading) {
++        DWORD got;
++        if (u->dev) {
++            WinUsb_AbortPipe(u->dev, u->in);
++            WinUsb_GetOverlappedResult(u->dev, &u->rd, &got, TRUE);
++        } else {
++            CancelIoEx(u->file, &u->rd);
++            GetOverlappedResult(u->file, &u->rd, &got, TRUE);
++        }
++    }
++    g_free(buf);
++    return NULL;
++}
++
++int nx_usb_read_full(nx_usb_t *u, void *out, size_t len, bool idle_ok, int timeout_ms, bool (*stop)(void)) {
++    const gint64 deadline = g_get_monotonic_time() + (gint64) timeout_ms * 1000;
++    int result = 1;
++    g_mutex_lock(&u->lock);
++    while (u->used < len) {
++        const gint64 now = g_get_monotonic_time();
++        if (u->gone || u->interrupted || (stop && stop())) { result = 0; break; }
++        if (!idle_ok && now >= deadline) { result = -1; break; }
++        g_cond_wait_until(&u->changed, &u->lock, now + 200000);
++    }
++    if (result == 1) {
++        size_t first = MIN(len, QUEUE - u->head);
++        memcpy(out, u->queue + u->head, first);
++        memcpy((uint8_t *) out + first, u->queue, len - first);
++        u->head = (u->head + len) % QUEUE;
++        u->used -= len;
++        g_cond_broadcast(&u->changed);
++    }
++    g_mutex_unlock(&u->lock);
++    return result;
++}
++
++bool nx_usb_lost(nx_usb_t *u) { return g_atomic_int_compare_and_exchange(&u->lost, 1, 0); }
++
++bool nx_usb_send(nx_usb_t *u, const void *buf, size_t len) {
++    OVERLAPPED wr;
++    memset(&wr, 0, sizeof wr);
++    wr.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
++    if (!wr.hEvent) return false;
++    DWORD sent = 0;
++    g_mutex_lock(&u->send_lock);
++    BOOL ok = u->dev ? WinUsb_WritePipe(u->dev, u->out, (PUCHAR) buf, (ULONG) len, NULL, &wr)
++                     : WriteFile(u->file, buf, (DWORD) len, NULL, &wr);
++    if (ok || GetLastError() == ERROR_IO_PENDING) {
++        if (WaitForSingleObject(wr.hEvent, SEND_MS) != WAIT_OBJECT_0) {
++            if (u->dev) WinUsb_AbortPipe(u->dev, u->out);
++            else CancelIoEx(u->file, &wr);
++        }
++        ok = u->dev ? WinUsb_GetOverlappedResult(u->dev, &wr, &sent, TRUE) : GetOverlappedResult(u->file, &wr, &sent, TRUE);
++    }
++    g_mutex_unlock(&u->send_lock);
++    CloseHandle(wr.hEvent);
++    return ok && sent == len;
++}
++
++void nx_usb_interrupt(nx_usb_t *u) {
++    g_mutex_lock(&u->lock);
++    u->interrupted = true;
++    g_cond_broadcast(&u->changed);
++    g_mutex_unlock(&u->lock);
++    SetEvent(u->stop);
++}
++
++void nx_usb_close(nx_usb_t *u) {
++    if (!u) return;
++    nx_usb_interrupt(u);
++    if (u->thread) g_thread_join(u->thread);
++    nx_usb_send(u, "SFTQ", 4);
++    if (u->dev) WinUsb_Free(u->dev);
++    CloseHandle(u->file);
++    CloseHandle(u->rd.hEvent);
++    CloseHandle(u->stop);
++    g_mutex_clear(&u->lock);
++    g_mutex_clear(&u->send_lock);
++    g_cond_clear(&u->changed);
++    g_free(u->queue);
++    g_free(u);
++}
++
++/* ------------------------------------------------------------------ finding it */
++
++/* the path WinUSB gives the device: under whatever interface GUID its installation chose */
++static bool device_path(HDEVINFO set, SP_DEVINFO_DATA *d, wchar_t *path, ULONG chars) {
++    wchar_t guids[512] = L"", id[MAX_DEVICE_ID_LEN];
++    DWORD size = sizeof guids - 2 * sizeof(wchar_t), type;
++    HKEY key = SetupDiOpenDevRegKey(set, d, DICS_FLAG_GLOBAL, 0, DIREG_DEV, KEY_READ);
++    if (key == INVALID_HANDLE_VALUE) return false;
++    LSTATUS rc = RegQueryValueExW(key, L"DeviceInterfaceGUIDs", NULL, &type, (BYTE *) guids, &size);
++    if (rc != ERROR_SUCCESS) {
++        size = sizeof guids - 2 * sizeof(wchar_t);
++        rc = RegQueryValueExW(key, L"DeviceInterfaceGUID", NULL, &type, (BYTE *) guids, &size);
++    }
++    RegCloseKey(key);
++    if (rc != ERROR_SUCCESS || !SetupDiGetDeviceInstanceIdW(set, d, id, MAX_DEVICE_ID_LEN, NULL)) return false;
++    for (wchar_t *g = guids; *g; g += wcslen(g) + 1) {
++        GUID guid;
++        if (SUCCEEDED(CLSIDFromString(g, &guid)) &&
++            CM_Get_Device_Interface_ListW(&guid, id, path, chars, CM_GET_DEVICE_INTERFACE_LIST_PRESENT) == CR_SUCCESS &&
++            path[0]) return true;
++    }
++    return false;
++}
++
++static bool is_device(const wchar_t *id, const wchar_t *wanted) {
++    const size_t n = wcslen(wanted);
++    return !_wcsnicmp(id, wanted, n) && (!id[n] || id[n] == L'&');
++}
++
++static nx_usb_state_t find(wchar_t *path, ULONG chars) {
++    nx_usb_state_t state = NX_USB_ABSENT;
++    HDEVINFO set = SetupDiGetClassDevsW(NULL, L"USB", NULL, DIGCF_ALLCLASSES | DIGCF_PRESENT);
++    if (set == INVALID_HANDLE_VALUE) return state;
++    SP_DEVINFO_DATA d = { .cbSize = sizeof d };
++    for (DWORD i = 0; state != NX_USB_OPEN && SetupDiEnumDeviceInfo(set, i, &d); i++) {
++        wchar_t ids[1024] = L"", service[64] = L"";
++        if (!SetupDiGetDeviceRegistryPropertyW(set, &d, SPDRP_HARDWAREID, NULL, (BYTE *) ids, sizeof ids - 4, NULL)) continue;
++        if (is_device(ids, WEBCAM_ID)) state = NX_USB_WEBCAM;
++        if (!is_device(ids, DEVICE_ID)) continue;
++        SetupDiGetDeviceRegistryPropertyW(set, &d, SPDRP_SERVICE, NULL, (BYTE *) service, sizeof service - 2, NULL);
++        if (!_wcsicmp(service, L"usbccgp")) continue;          /* several functions: each is in the list too */
++        state = !_wcsicmp(service, L"WinUSB") && device_path(set, &d, path, chars) ? NX_USB_OPEN : NX_USB_NO_DRIVER;
++    }
++    SetupDiDestroyDeviceInfoList(set);
++    return state;
++}
++
++static bool open_endpoints(nx_usb_t *u) {
++    USB_INTERFACE_DESCRIPTOR desc;
++    if (!WinUsb_Initialize(u->file, &u->dev)) {
++        u->dev = NULL;
++        return false;
++    }
++    if (!WinUsb_QueryInterfaceSettings(u->dev, 0, &desc)) return false;
++    for (UCHAR i = 0; i < desc.bNumEndpoints; i++) {
++        WINUSB_PIPE_INFORMATION p;
++        if (!WinUsb_QueryPipe(u->dev, 0, i, &p) || p.PipeType != UsbdPipeTypeBulk) continue;
++        if (USB_ENDPOINT_DIRECTION_IN(p.PipeId)) {
++            u->in = p.PipeId;
++            u->unit = p.MaximumPacketSize;
++        } else {
++            u->out = p.PipeId;
++        }
++    }
++    return u->in && u->out && u->unit && CHUNK % u->unit == 0;
++}
++
++nx_usb_t *nx_usb_open(nx_usb_state_t *state) {
++    wchar_t path[512] = L"";
++    /* for the tests: a message pipe, where one message stands for one transfer (tests/fake_switch.py --usb) */
++    const DWORD n = GetEnvironmentVariableW(L"INFINITE_MIRROR_USB_PIPE", path, 512);
++    const bool test = n > 0 && n < 512;
++    if (!test && (*state = find(path, 512)) != NX_USB_OPEN) return NULL;
++    HANDLE file = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, test ? 0 : FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
++                              FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED, NULL);
++    if (file == INVALID_HANDLE_VALUE) {
++        *state = GetLastError() == ERROR_FILE_NOT_FOUND ? NX_USB_ABSENT : NX_USB_BUSY;
++        return NULL;
++    }
++    nx_usb_t *u = g_new0(nx_usb_t, 1);
++    u->file = file;
++    bool ok;
++    if (test) {
++        DWORD mode = PIPE_READMODE_MESSAGE;
++        u->unit = 512;
++        ok = SetNamedPipeHandleState(file, &mode, NULL, NULL);
++    } else {
++        ok = open_endpoints(u);
++    }
++    if (!ok) {
++        if (u->dev) WinUsb_Free(u->dev);
++        CloseHandle(file);
++        g_free(u);
++        *state = NX_USB_BUSY;
++        return NULL;
++    }
++    u->rd.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
++    u->stop = CreateEventW(NULL, TRUE, FALSE, NULL);
++    u->queue = (uint8_t *) g_malloc(QUEUE);
++    g_mutex_init(&u->lock);
++    g_mutex_init(&u->send_lock);
++    g_cond_init(&u->changed);
++    u->thread = g_thread_new("nx-usb", read_thread, u);
++    *state = NX_USB_OPEN;
++    return u;
++}
+diff --git b/renderers/nx_usb.h b/renderers/nx_usb.h
+new file mode 100644
+index 0000000..302d1a0
+--- /dev/null
++++ b/renderers/nx_usb.h
+@@ -0,0 +1,63 @@
++/*
++ * Infinite Mirror - the Nintendo Switch on a USB cable (Windows, through WinUSB).
++ *
++ * The stream is the one of the network (see nx_source.c), one bulk transfer for a packet's header and one for what
++ * follows it. The console sends the next packet only when this one was read, so a thread does nothing but read.
++ *
++ * This program is free software; you can redistribute it and/or modify it under the terms of
++ * the GNU General Public License as published by the Free Software Foundation; either version 3
++ * of the License, or (at your option) any later version.
++ */
++
++#ifndef NX_USB_H
++#define NX_USB_H
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++typedef struct nx_usb_s nx_usb_t;
++
++typedef enum {
++    NX_USB_OPEN,
++    NX_USB_ABSENT,       /* no console on the cable */
++    NX_USB_NO_DRIVER,    /* it is there, without WinUSB */
++    NX_USB_WEBCAM,       /* it is there as a webcam */
++    NX_USB_BUSY,         /* another program is using it */
++} nx_usb_state_t;
++
++/* the console on the cable, or NULL and the reason */
++nx_usb_t *nx_usb_open(nx_usb_state_t *state);
++
++/* Same contract as im_net_read_full(): 1 = ok, 0 = unplugged or stop, -1 = silent in the middle of the data. */
++int nx_usb_read_full(nx_usb_t *u, void *buf, size_t len, bool idle_ok, int timeout_ms, bool (*stop)(void));
++
++/* one short message to the console; false = it did not take it */
++bool nx_usb_send(nx_usb_t *u, const void *buf, size_t len);
++
++/* true once after part of the stream was lost: the pictures need a new keyframe */
++bool nx_usb_lost(nx_usb_t *u);
++
++void nx_usb_interrupt(nx_usb_t *u);      /* ends a read that is waiting */
++void nx_usb_close(nx_usb_t *u);          /* says goodbye: the console stops sending at once */
++
++/* ---- the framing alone, for the tests */
++#define NX_USB_TIMEOUT (-1)      /* nothing yet: the same read goes on at the next call */
++#define NX_USB_ERROR   (-2)      /* this transfer is lost */
++#define NX_USB_GONE    (-3)
++/* One bulk read: up to cap bytes (a multiple of the endpoint's packet size), fewer when the console's transfer ends
++ * before. Returns the bytes, 0 for an empty transfer, or one of the above. */
++typedef int (*nx_usb_transfer_fn)(void *ctx, uint8_t *buf, uint32_t cap, int timeout_ms);
++/* Reads one packet, header and content, into *buf (grown as needed). Returns its size; 0 = none this time, with *lost
++ * set when what came was not a whole packet; NX_USB_GONE. */
++int nx_usb_packet(nx_usb_transfer_fn transfer, void *ctx, uint32_t unit, uint8_t **buf, uint32_t *cap, bool *lost);
 +
 +#ifdef __cplusplus
 +}
@@ -8587,15 +9098,18 @@ index 4a6e012..9c4e3d9 100644
  void video_renderer_set_device_model(const char *model, const char *name);
 diff --git b/tests/fake_switch.py b/tests/fake_switch.py
 new file mode 100644
-index 0000000..33afef7
+index 0000000..05d8815
 --- /dev/null
 +++ b/tests/fake_switch.py
-@@ -0,0 +1,104 @@
+@@ -0,0 +1,151 @@
 +#!/usr/bin/env python3
-+"""Infinite Mirror - pretends to be a Switch running Switch Frame Tap (SFTR v2, port 9950).
++"""Infinite Mirror - pretends to be a Switch running Switch Frame Tap (SFTR v2, port 9950 or a USB cable).
 +
 +    fake_switch.py <folder with one H.264 access unit per file> [--seconds N] [--burst MS] [--drop-after N] [--ini FILE] [--log TEXT]
-+                   [--size WxH]
++                   [--size WxH] [--usb NAME] [--damage N]
++
++With --usb the cable is the message pipe \\\\.\\pipe\\NAME, one message for each USB transfer; give its full name to uxplay
++in the environment variable INFINITE_MIRROR_USB_PIPE.
 +
 +Make the folder with:
 +    gst-launch-1.0 videotestsrc num-buffers=600 ! video/x-raw,width=1280,height=720,framerate=60/1 ! nvh264enc bframes=0 \
@@ -8603,6 +9117,7 @@ index 0000000..33afef7
 +        ! multifilesink location=au%04d.h264
 +"""
 +import argparse, glob, math, os, socket, struct, sys, threading, time
++from multiprocessing.connection import Listener
 +
 +VIDEO, KEY, AUDIO, STATUS, REPORT = 2, 4, 8, 16, 256
 +
@@ -8610,6 +9125,31 @@ index 0000000..33afef7
 +def packet(flags, a, b, age_us, payload):
 +    # 32 bytes: magic, version, flags, width/rate, height/channels, age, size, reserved
 +    return struct.pack("<IHHIIIII", 0x52544653, 2, flags, a, b, age_us, len(payload), 0)[:32].ljust(32, b"\0") + payload
++
++
++class Cable:
++    """the USB cable as a socket: a transfer for each header and one for what follows, an empty one after a full packet"""
++    def __init__(self, conn):
++        self.conn = conn
++
++    def recv(self, _):
++        try:
++            return self.conn.recv_bytes()
++        except EOFError:
++            return b""
++
++    def sendall(self, data):
++        while data:
++            size = struct.unpack_from("<I", data, 20)[0]
++            self.conn.send_bytes(data[:32])
++            if size:
++                self.conn.send_bytes(data[32:32 + size])
++                if size % 512 == 0:
++                    self.conn.send_bytes(b"")
++            data = data[32 + size:]
++
++    def close(self):
++        self.conn.close()
 +
 +
 +def main():
@@ -8620,6 +9160,8 @@ index 0000000..33afef7
 +    p.add_argument("--drop-after", type=float, default=0, help="close the first connection after N seconds")
 +    p.add_argument("--ini", help="config.ini to send when asked for a report")
 +    p.add_argument("--size", default="1280x720", help="of the pictures in the folder")
++    p.add_argument("--usb", help="name of the pipe that stands for the cable")
++    p.add_argument("--damage", type=float, default=0, help="USB: a cut transfer every N seconds, and one before the start")
 +    p.add_argument("--log", default="encoding 1280x720 (the handheld picture, 1:1)", help="what its log says about the size")
 +    o = p.parse_args()
 +    width, height = map(int, o.size.split("x"))
@@ -8630,20 +9172,25 @@ index 0000000..33afef7
 +    aus = [open(f, "rb").read() for f in sorted(glob.glob(os.path.join(o.folder, "au*.h264")))]
 +    keys = [any(au[i:i + 3] == b"\0\0\1" and au[i + 3] & 31 == 5 for i in range(min(len(au) - 3, 400))) for au in aus]
 +    tone = [int(3000 * math.sin(2 * math.pi * 440 * i / 48000)) for i in range(4800)]
-+    srv = socket.socket()
-+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-+    srv.bind(("127.0.0.1", 9950))
-+    srv.listen(1)
-+    srv.settimeout(o.seconds)
++    if o.usb:
++        srv = Listener("\\\\.\\pipe\\" + o.usb, "AF_PIPE")
++        threading.Timer(o.seconds + 1, lambda: os._exit(0)).start()      # accept() has no time limit
++    else:
++        srv = socket.socket()
++        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
++        srv.bind(("127.0.0.1", 9950))
++        srv.listen(1)
++        srv.settimeout(o.seconds)
 +    end = time.perf_counter() + o.seconds
 +    first = True
 +    while time.perf_counter() < end:
 +        try:
-+            c, _ = srv.accept()
++            c = Cable(srv.accept()) if o.usb else srv.accept()[0]
 +        except OSError:
 +            break
 +        print("client connected", flush=True)
-+        c.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
++        if not o.usb:
++            c.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
 +        want_key, want_report = threading.Event(), threading.Event()
 +
 +        def reader():
@@ -8656,12 +9203,17 @@ index 0000000..33afef7
 +                        want_key.set()
 +                    if m == b"SFTG":
 +                        want_report.set()
++                    if m == b"SFTQ":
++                        print("goodbye", flush=True)
 +            except OSError:
 +                pass
 +        threading.Thread(target=reader, daemon=True).start()
 +        start = time.perf_counter()
 +        n, i, out = 0, 0, b""
++        damage = 0
 +        try:
++            if o.usb and o.damage:
++                c.conn.send_bytes(b"\x55" * 70000)
 +            while time.perf_counter() < end:
 +                if want_key.is_set():
 +                    want_key.clear()
@@ -8677,6 +9229,12 @@ index 0000000..33afef7
 +                out += packet(VIDEO | (KEY if keys[i % len(aus)] else 0), width, height, 9000, au)
 +                pcm = b"".join(struct.pack("<hh", tone[(n * 800 + k) % 4800], tone[(n * 800 + k) % 4800]) for k in range(800))
 +                out += packet(AUDIO, 48000, 2, 0, pcm)
++                if o.usb and o.damage and time.perf_counter() - start > (damage + 1) * o.damage:
++                    damage += 1
++                    print("damaged transfer", flush=True)
++                    c.conn.send_bytes(out[:32])
++                    c.conn.send_bytes(out[32:32 + len(au) // 2 | 1])
++                    out = b""
 +                n += 1
 +                i += 1
 +                if not o.burst or n % max(1, round(o.burst * 60 / 1000)) == 0:
@@ -8836,10 +9394,10 @@ index 0000000..715691b
 +}
 diff --git b/tests/test_core.c b/tests/test_core.c
 new file mode 100644
-index 0000000..800847d
+index 0000000..13799a2
 --- /dev/null
 +++ b/tests/test_core.c
-@@ -0,0 +1,353 @@
+@@ -0,0 +1,441 @@
 +/*
 + * Infinite Mirror - tests of the modules that only turn bytes into bytes. Run with ctest.
 + *
@@ -8855,8 +9413,10 @@ index 0000000..800847d
 +#include "../renderers/im_clock.h"
 +#include "../renderers/scrcpy_proto.h"
 +#ifdef _WIN32
++#include <glib.h>
 +#include "../renderers/adb_client.h"
 +#include "../renderers/android_source.h"
++#include "../renderers/nx_usb.h"
 +#endif
 +
 +static int failures = 0, checks = 0;
@@ -9178,6 +9738,91 @@ index 0000000..800847d
 +}
 +#endif
 +
++#ifdef _WIN32
++/* a cable that delivers the given transfers one after the other, each read by one or more calls */
++typedef struct { const uint8_t *data; int size; } transfer_t;
++typedef struct { const transfer_t *t; int count, at, offset; } cable_t;
++
++static int cable_read(void *ctx, uint8_t *buf, uint32_t cap, int timeout_ms) {
++    cable_t *c = (cable_t *) ctx;
++    (void) timeout_ms;
++    if (c->at == c->count) return NX_USB_GONE;
++    const transfer_t *t = &c->t[c->at];
++    if (t->size < 0) {                 /* one of the NX_USB_ codes */
++        c->at++;
++        return t->size;
++    }
++    CHECK(cap % 512 == 0);
++    int n = t->size - c->offset;
++    if (n > (int) cap) n = (int) cap;
++    memcpy(buf, t->data + c->offset, (size_t) n);
++    c->offset += n;
++    if (c->offset == t->size) {
++        c->at++;
++        c->offset = 0;
++    }
++    return n;
++}
++
++static const uint8_t *usb_header(uint32_t size) {
++    static uint8_t h[8][32];
++    static int k;
++    uint8_t *p = h[k++ % 8];
++    memset(p, 0, 32);
++    memcpy(p, "SFTR\2", 5);
++    for (int i = 0; i < 4; i++) p[20 + i] = (uint8_t) (size >> (8 * i));
++    return p;
++}
++
++static void test_usb(void) {
++    static uint8_t body[3 * 1024 * 1024];
++    for (size_t i = 0; i < sizeof body; i++) body[i] = (uint8_t) (i * 7 + i / 512);
++    uint8_t *buf = NULL;
++    uint32_t cap = 0;
++    bool lost = false;
++#define NEXT(c) (lost = false, nx_usb_packet(cable_read, &(c), 512, &buf, &cap, &lost))
++#define CABLE(...) const transfer_t list[] = { __VA_ARGS__ }; cable_t c = { list, (int) (sizeof list / sizeof *list), 0, 0 }
++    {   /* sizes around whole USB packets, nothing to say, a pause in the middle, more than one read */
++        CABLE({ usb_header(700), 32 }, { body, 700 }, { usb_header(1024), 32 }, { body, 1024 }, { usb_header(0), 32 },
++              { NULL, NX_USB_TIMEOUT }, { usb_header(512), 32 }, { NULL, NX_USB_TIMEOUT }, { body, 512 }, { body, 0 },
++              { usb_header(sizeof body), 32 }, { body, sizeof body }, { usb_header(1), 32 }, { body, 1 });
++        CHECK(NEXT(c) == 732 && !lost && !memcmp(buf + 32, body, 700));
++        CHECK(NEXT(c) == 32 + 1024 && !lost && !memcmp(buf + 32, body, 1024));
++        CHECK(NEXT(c) == 32 && !lost);
++        CHECK(NEXT(c) == 0 && !lost);
++        CHECK(NEXT(c) == 32 + 512 && !lost);
++        CHECK(NEXT(c) == 0 && !lost);              /* the empty transfer after a full one */
++        CHECK(NEXT(c) == (int) (32 + sizeof body) && !lost && !memcmp(buf + 32, body, sizeof body));
++        CHECK(NEXT(c) == 33 && !lost);
++        CHECK(NEXT(c) == NX_USB_GONE);
++    }
++    {   /* begun in the middle of a picture: found again at the next header */
++        CABLE({ body, 1300 }, { usb_header(600), 32 }, { body, 600 });
++        int n, skipped = 0;
++        while ((n = NEXT(c)) == 0 && lost) skipped++;
++        CHECK(n == 632 && skipped == 3);
++    }
++    {   /* a picture cut short, one that fails, a size that cannot be */
++        CABLE({ usb_header(5000), 32 }, { body, 1000 }, { usb_header(600), 32 }, { body, 600 },
++              { usb_header(5000), 32 }, { NULL, NX_USB_ERROR }, { usb_header(0xF0000000u), 32 }, { usb_header(8), 32 }, { body, 8 });
++        CHECK(NEXT(c) == 0 && lost);
++        CHECK(NEXT(c) == 632 && !lost);
++        CHECK(NEXT(c) == 0 && lost);
++        CHECK(NEXT(c) == 0 && lost);
++        CHECK(NEXT(c) == 40 && !lost);
++    }
++    {   /* unplugged, or silent for good, in the middle */
++        CABLE({ usb_header(5000), 32 }, { NULL, NX_USB_GONE });
++        CHECK(NEXT(c) == NX_USB_GONE);
++        const transfer_t t = { NULL, NX_USB_TIMEOUT };
++        const transfer_t silent[] = { { usb_header(5000), 32 }, t, t, t, t, t, t, t };
++        cable_t s = { silent, 8, 0, 0 };
++        CHECK(NEXT(s) == NX_USB_GONE && s.at < 8);
++    }
++    g_free(buf);
++}
++#endif
++
 +int main(void) {
 +    test_scrcpy_messages();
 +    test_scrcpy_headers();
@@ -9187,6 +9832,7 @@ index 0000000..800847d
 +    test_clock();
 +    test_hid();
 +#ifdef _WIN32
++    test_usb();
 +    test_adb();
 +    test_android_options();
 +#endif
@@ -15493,7 +16139,7 @@ index 0000000..20f0a35
 +24c077cb675b72adfa759e9d46a561585201a999fba172e196de85c71aae7e56  bin/scrcpy-server
 +SUMS
 diff --git a/uxplay.cpp b/uxplay.cpp
-index 38dd417..af319eb 100644
+index 38dd417..25556d4 100644
 --- a/uxplay.cpp
 +++ b/uxplay.cpp
 @@ -73,6 +73,13 @@
@@ -15532,23 +16178,24 @@ index 38dd417..af319eb 100644
  static FILE *video_dumpfile = NULL;
  static std::string video_dumpfile_name = "videodump";
  static int video_dump_limit = 0;
-@@ -1131,6 +1153,8 @@ static void print_info (char *name) {
+@@ -1131,6 +1153,9 @@ static void print_info (char *name) {
      printf("-vsync [x]Mirror mode: sync audio to video using timestamps (default)\n");
      printf("          x is optional audio delay: millisecs, decimal, can be neg.\n");
      printf("-vsync no Switch off audio/(server)video timestamp synchronization \n");
-+    printf("-nx auto|ip Play a Nintendo Switch running Switch Frame Tap (TCP 9950)\n");
-+    printf("          instead of acting as an AirPlay receiver: \"auto\" finds it\n");
++    printf("-nx x     Play a Nintendo Switch running Switch Frame Tap instead of\n");
++    printf("          acting as an AirPlay receiver: x is its address, \"auto\" finds\n");
++    printf("          it on the network, \"usb\" on a cable, \"any\" wherever it is\n");
      printf("-async [x]Audio-Only mode: sync audio to client video (default: no)\n");
      printf("-async no Switch off audio/(client)video timestamp synchronization\n");
      printf("-db l[:h] Set minimum volume attenuation to l dB (decibels, negative);\n");
-@@ -1915,6 +1939,37 @@ static void parse_arguments (int argc, char *argv[]) {
+@@ -1915,6 +1940,37 @@ static void parse_arguments (int argc, char *argv[]) {
              video_converter = "v4l2convert";
          } else if (arg == "-fs" ) {
              fullscreen = true;
 +        } else if (arg == "-stats") {
 +            gui_stats = true;
 +        } else if (arg == "-nx") {
-+            /* Infinite Mirror: Nintendo Switch source. auto | auto:<last ip> | <ip>[:port] */
++            /* Infinite Mirror: Nintendo Switch source, see nx_source_run() */
 +            if (!option_has_value(i, argc, arg, argv[i+1])) exit(1);
 +            nx_target = argv[++i];
 +#ifdef _WIN32
@@ -15579,7 +16226,7 @@ index 38dd417..af319eb 100644
          } else if (arg == "-FPSdata") {
              show_client_FPS_data = true;
          } else if (arg == "-reset") {
-@@ -2758,6 +2813,15 @@ extern "C" void conn_destroy (void *cls) {
+@@ -2758,6 +2814,15 @@ extern "C" void conn_destroy (void *cls) {
      open_connections--;
      LOGD("Open connections: %i", open_connections);
      if (open_connections == 0) {
@@ -15595,7 +16242,7 @@ index 38dd417..af319eb 100644
          remote_clock_offset = 0;
          if (use_audio) {
              audio_renderer_stop();
-@@ -2814,6 +2878,10 @@ extern "C" void report_client_request(void *cls, char *deviceid, char * model, c
+@@ -2814,6 +2879,10 @@ extern "C" void report_client_request(void *cls, char *deviceid, char * model, c
          *admit = false;
          LOGI("*** attempt to connect by blocked client (clientID %s): DENIED\n", deviceid);
      }
@@ -15606,7 +16253,7 @@ index 38dd417..af319eb 100644
      // Pass device model to renderer for device frame display
      if (*admit && use_video) {
          video_renderer_set_device_model(model, name);
-@@ -2821,10 +2889,12 @@ extern "C" void report_client_request(void *cls, char *deviceid, char * model, c
+@@ -2821,10 +2890,12 @@ extern "C" void report_client_request(void *cls, char *deviceid, char * model, c
  }
  
  extern "C" void audio_process (void *cls, raop_ntp_t *ntp, audio_decode_struct *data) {
@@ -15621,7 +16268,7 @@ index 38dd417..af319eb 100644
          mux_renderer_push_audio(data->data, data->data_len, data->ntp_time_remote);
      }
      if (use_audio) {
-@@ -2855,7 +2925,160 @@ extern "C" void audio_process (void *cls, raop_ntp_t *ntp, audio_decode_struct *
+@@ -2855,7 +2926,160 @@ extern "C" void audio_process (void *cls, raop_ntp_t *ntp, audio_decode_struct *
      }
  }
  
@@ -15782,7 +16429,7 @@ index 38dd417..af319eb 100644
      if (dump_video) {
          dump_video_to_file(data->data, data->data_len);
      }
-@@ -3477,6 +3700,15 @@ int main (int argc, char *argv[]) {
+@@ -3477,6 +3701,15 @@ int main (int argc, char *argv[]) {
          read_config_file(config_file.c_str(), argv[0]);
      }
      parse_arguments (argc, argv);
@@ -15798,7 +16445,7 @@ index 38dd417..af319eb 100644
  
  #if !defined(__APPLE__) || !defined(UXPLAY_HAVE_APPLE_P2P)
      if (peer_to_peer) {
-@@ -3708,7 +3940,14 @@ int main (int argc, char *argv[]) {
+@@ -3708,7 +3941,14 @@ int main (int argc, char *argv[]) {
      logger_set_callback(render_logger, log_callback, NULL);
      logger_set_level(render_logger, log_level);
  
@@ -15813,7 +16460,7 @@ index 38dd417..af319eb 100644
          audio_renderer_init(render_logger, audiosink.c_str(), &audio_sync, &video_sync, audio_rtp_pipeline.c_str());
      } else {
          LOGI("audio_disabled");
-@@ -3847,6 +4086,9 @@ int main (int argc, char *argv[]) {
+@@ -3847,6 +4087,9 @@ int main (int argc, char *argv[]) {
  }
   
  static void cleanup() {

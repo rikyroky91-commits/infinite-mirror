@@ -82,13 +82,18 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int show) {
     hInst = hi;
     FindFolders();
 
-    // elevated helper started by the Firewall button: add the rule for uxplay.exe next to this program and exit
+    // elevated helpers: the firewall rule for uxplay.exe next to this program, the USB driver of the Switch
     int argc = 0;
     LPWSTR *argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     bool firewallHelper = argv && argc == 2 && wcscmp(argv[1], L"--firewall") == 0;
+    bool driverHelper = argv && argc == 2 && wcscmp(argv[1], L"--switch-driver") == 0;
     if (argv) LocalFree(argv);
     if (firewallHelper) {
         HRESULT hr = AddFirewallRule(exeDir + L"\\uxplay.exe");
+        return SUCCEEDED(hr) ? 0 : (int)hr;
+    }
+    if (driverHelper) {
+        HRESULT hr = InstallSwitchDriver();
         return SUCCEEDED(hr) ? 0 : (int)hr;
     }
 
