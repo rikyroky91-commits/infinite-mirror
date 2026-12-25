@@ -16,6 +16,7 @@ void ReadUi() {
     g.hdr = Checked(CTL_HDR);
     g.upscale = Checked(CTL_UPSCALE);
     g.framegen = Checked(CTL_FRAMEGEN);
+    g.toHdr = Checked(CTL_TO_HDR);
     g.neural = Checked(CTL_NEURAL);
     if (!running) g.fullscreen = Checked(CTL_FULLSCREEN);
     g.aspect = ComboSel(CTL_ASPECT);
@@ -41,11 +42,13 @@ void UpdateDependentControls() {
     // only the iPhone sends HDR; our effects run in our own Direct3D 12 window (8-bit): not with HDR, nor with D3D11/CPU
     const bool hdrPossible = !h264only && ComboSel(CTL_ENGINE) != ENGINE_CPU && source == SRC_IPHONE;
     const bool d3d12 = ComboSel(CTL_ENGINE) == ENGINE_D3D12;
-    if (!d3d12) for (int id : { CTL_UPSCALE, CTL_FRAMEGEN, CTL_NEURAL }) Check(id, false);
-    const bool effects = Checked(CTL_UPSCALE) || Checked(CTL_FRAMEGEN) || Checked(CTL_NEURAL);
+    static const int boxes[] = { CTL_UPSCALE, CTL_FRAMEGEN, CTL_TO_HDR, CTL_NEURAL };
+    if (!d3d12) for (int id : boxes) Check(id, false);
+    bool effects = false;
+    for (int id : boxes) effects |= Checked(id);
     if (effects || !hdrPossible) Check(CTL_HDR, false);
     Enable(CTL_HDR, idle && hdrPossible && !effects);
-    for (int id : { CTL_UPSCALE, CTL_FRAMEGEN, CTL_NEURAL }) Enable(id, idle && d3d12 && !Checked(CTL_HDR));
+    for (int id : boxes) Enable(id, idle && d3d12 && !Checked(CTL_HDR));
     // the Switch chooses resolution, frame rate and codec itself (720p/1080p, up to 60 fps, H.264)
     for (int id : { CTL_RES, CTL_FPS, CTL_CODEC }) Enable(id, idle && !nx);
     Enable(CTL_NXIP, idle && ComboSel(CTL_NX_LINK) != NX_USB);
@@ -94,8 +97,8 @@ static void ApplySourceUi() {
         L"\"Desktop wireless\" apre DeX su uno schermo a parte: il telefono resta libero." :
         L"Sull'iPhone: Centro di Controllo → Duplica schermo → scegli il nome. Stessa rete o modalità diretta. "
         L"Mouse e tastiera: l'iPhone li vede come accessorio Bluetooth con il nome del PC.";
-    SetText(CTL_HELP, help + L"\nNella finestra video: F11 / doppio clic schermo intero · Esc esci · F1 statistiche · F2 adattamento · "
-                             L"F3 upscaling · F4 frame gen · F6 DLSS 5" + (nx ? L"" : L" · F5 mouse e tastiera al telefono"));
+    SetText(CTL_HELP, help + L"\nNella finestra video: F11 schermo intero · F1 statistiche · F2 adattamento · "
+                             L"F3 upscaling · F4 frame gen · F6 DLSS 5 · F7 HDR" + (nx ? L"" : L" · F5 mouse e tastiera"));
     SetText(CTL_START, nx ? L"Avvia (Switch)" : droid ? L"Avvia (Android)" : L"Avvia ricevitore");
     UpdateDependentControls();
 }
@@ -103,7 +106,7 @@ static void ApplySourceUi() {
 void SetSettingsEnabled(bool enable) {
     // aspect, on-screen statistics and mouse and keyboard stay changeable while running
     for (int id : { CTL_SOURCE, CTL_NAME, CTL_NX_LINK, CTL_NXIP, CTL_PHONES, CTL_ANDROID_MODE, CTL_PIN_CHECK, CTL_PIN, CTL_RES, CTL_FPS, CTL_CODEC,
-                    CTL_ENGINE, CTL_HDR, CTL_UPSCALE, CTL_FRAMEGEN, CTL_NEURAL, CTL_LATENCY, CTL_BUFFER, CTL_AUDIO, CTL_START })
+                    CTL_ENGINE, CTL_HDR, CTL_UPSCALE, CTL_FRAMEGEN, CTL_TO_HDR, CTL_NEURAL, CTL_LATENCY, CTL_BUFFER, CTL_AUDIO, CTL_START })
         Enable(id, enable);
     Enable(CTL_STOP, !enable);
     SetText(CTL_FULLSCREEN, enable ? L"Schermo intero all'avvio" : L"Schermo intero (F11)");
@@ -181,6 +184,7 @@ static void ApplySettings() {
     Check(CTL_HDR, g.hdr);
     Check(CTL_UPSCALE, g.upscale);
     Check(CTL_FRAMEGEN, g.framegen);
+    Check(CTL_TO_HDR, g.toHdr);
     Check(CTL_NEURAL, g.neural);
     Check(CTL_FULLSCREEN, g.fullscreen);
     Check(CTL_OSD, g.osd);
@@ -231,13 +235,14 @@ void BuildUi() {
     Combo(CTL_ENGINE, F, 272, 230, { L"GPU Direct3D 12 (consigliato)", L"GPU Direct3D 11", L"CPU (software)" });
     Label(L"Adattamento", L + 12, 304, 110);
     Combo(CTL_ASPECT, F, 302, 230, { kAspectNames[0], kAspectNames[1], kAspectNames[2] });
-    Box(L"Schermo intero all'avvio", L + 12, 336, 175, CTL_FULLSCREEN);
-    Box(L"Statistiche sul video (F1)", L + 192, 336, 170, CTL_OSD);
-    Box(L"Upscaling RTX / FSR (F3)", L + 12, 362, 175, CTL_UPSCALE);
-    Box(L"Frame generation (F4)", L + 192, 362, 170, CTL_FRAMEGEN);
-    Box(L"HDR 10-bit (H.265)", L + 12, 388, 175, CTL_HDR);
-    Box(L"DLSS 5 (F6)", L + 192, 388, 88, CTL_NEURAL);
-    Button(L"DLSS 5…", L + 282, 386, 76, 26, CTL_DLSS);
+    Box(L"Schermo intero all'avvio", L + 12, 330, 175, CTL_FULLSCREEN);
+    Box(L"Statistiche sul video (F1)", L + 192, 330, 170, CTL_OSD);
+    Box(L"Upscaling RTX / FSR (F3)", L + 12, 352, 175, CTL_UPSCALE);
+    Box(L"Frame generation (F4)", L + 192, 352, 170, CTL_FRAMEGEN);
+    Box(L"Da SDR a HDR (F7)", L + 12, 374, 175, CTL_TO_HDR);
+    Box(L"HDR originale dell'iPhone", L + 12, 396, 175, CTL_HDR);
+    Box(L"DLSS 5 (F6)", L + 192, 374, 88, CTL_NEURAL);
+    Button(L"DLSS 5…", L + 282, 376, 76, 26, CTL_DLSS);
 
     // --- latency
     Group(L"Latenza", L, 428, W, 150);
@@ -312,7 +317,7 @@ static void OnCommand(int id, int code) {
     case CTL_ASPECT: if (code == CBN_SELCHANGE) SetAspect(ComboSel(CTL_ASPECT)); return;
     case CTL_SOURCE: if (code == CBN_SELCHANGE) ApplySourceUi(); return;
     }
-    if (code == CBN_SELCHANGE || id == CTL_PIN_CHECK || id == CTL_HDR || id == CTL_UPSCALE || id == CTL_FRAMEGEN)
+    if (code == CBN_SELCHANGE || id == CTL_PIN_CHECK || id == CTL_HDR || id == CTL_UPSCALE || id == CTL_FRAMEGEN || id == CTL_TO_HDR)
         UpdateDependentControls();
 }
 

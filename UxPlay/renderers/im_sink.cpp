@@ -25,7 +25,7 @@ typedef struct _ImSink {
     Presenter *presenter;
     std::thread *warm_up;
     GMutex lock;
-    gboolean fullscreen, keep_aspect, redraw, frame_generation, upscaling, rtx, neural_rendering;
+    gboolean fullscreen, keep_aspect, redraw, frame_generation, upscaling, rtx, hdr, neural_rendering;
     gfloat scale_x, scale_y, neural_intensity;
 } ImSink;
 
@@ -34,7 +34,7 @@ typedef struct _ImSinkClass {
 } ImSinkClass;
 
 enum { PROP_0, PROP_FULLSCREEN, PROP_FORCE_ASPECT_RATIO, PROP_SCALE_X, PROP_SCALE_Y, PROP_REDRAW, PROP_FRAME_GENERATION,
-       PROP_UPSCALING, PROP_RTX, PROP_NEURAL_RENDERING, PROP_NEURAL_INTENSITY };
+       PROP_UPSCALING, PROP_RTX, PROP_HDR, PROP_NEURAL_RENDERING, PROP_NEURAL_INTENSITY };
 
 G_DEFINE_TYPE (ImSink, im_sink, GST_TYPE_VIDEO_SINK)
 #define IM_SINK(o) ((ImSink *) (o))
@@ -68,6 +68,10 @@ static void im_sink_set_property (GObject *object, guint id, const GValue *value
         self->rtx = g_value_get_boolean(value);
         if (self->presenter) self->presenter->SetRtx(self->rtx);
         break;
+    case PROP_HDR:
+        self->hdr = g_value_get_boolean(value);
+        if (self->presenter) self->presenter->SetHdr(self->hdr);
+        break;
     case PROP_NEURAL_RENDERING:
         self->neural_rendering = g_value_get_boolean(value);
         if (self->presenter) self->presenter->SetNeuralRendering(self->neural_rendering);
@@ -98,6 +102,7 @@ static void im_sink_get_property (GObject *object, guint id, GValue *value, GPar
     case PROP_FRAME_GENERATION: g_value_set_boolean(value, self->frame_generation); break;
     case PROP_UPSCALING: g_value_set_boolean(value, self->upscaling); break;
     case PROP_RTX: g_value_set_boolean(value, self->rtx); break;
+    case PROP_HDR: g_value_set_boolean(value, self->hdr); break;
     case PROP_NEURAL_RENDERING: g_value_set_boolean(value, self->neural_rendering); break;
     case PROP_NEURAL_INTENSITY: g_value_set_float(value, self->neural_intensity); break;
     default: G_OBJECT_WARN_INVALID_PROPERTY_ID(object, id, pspec);
@@ -129,6 +134,7 @@ static Presenter::Options options (ImSink *self) {
     o.frame_generation = self->frame_generation;
     o.upscaling = self->upscaling;
     o.rtx = self->rtx;
+    o.hdr = self->hdr;
     o.neural_rendering = self->neural_rendering;
     o.neural_intensity = self->neural_intensity;
     o.fullscreen = self->fullscreen;
@@ -241,6 +247,9 @@ static void im_sink_class_init (ImSinkClass *klass) {
     g_object_class_install_property(object_class, PROP_RTX,
         g_param_spec_boolean("rtx-upscaling", "RTX upscaling",
                              "Upscale with NVIDIA RTX Video Super Resolution where it works, otherwise with FSR 1", TRUE, rw));
+    g_object_class_install_property(object_class, PROP_HDR,
+        g_param_spec_boolean("sdr-to-hdr", "SDR to HDR",
+                             "Convert the picture to HDR10 while the screen has HDR switched on", FALSE, rw));
     g_object_class_install_property(object_class, PROP_NEURAL_RENDERING,
         g_param_spec_boolean("neural-rendering", "Neural rendering",
                              "NVIDIA DLSS 5 Neural Rendering with the runtime named by IM_DLSSNR_RUNTIME", FALSE, rw));
@@ -269,7 +278,7 @@ static void im_sink_init (ImSink *self) {
     self->redraw = TRUE;
     self->frame_generation = FALSE;
     self->upscaling = FALSE;
-    self->neural_rendering = FALSE;
+    self->neural_rendering = self->hdr = FALSE;
     self->rtx = TRUE;
     self->scale_x = self->scale_y = self->neural_intensity = 1.0f;
     gst_video_info_init(&self->info);

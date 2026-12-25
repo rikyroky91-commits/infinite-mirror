@@ -1,5 +1,5 @@
 /*
- * Infinite Mirror - RTX Video Super Resolution (see im_rtxvsr.h).
+ * Infinite Mirror - RTX Video Super Resolution and HDR (see im_rtxvsr.h).
  *
  * This program is free software; you can redistribute it and/or modify it under the terms of the
  * GNU General Public License as published by the Free Software Foundation; either version 3 of the
@@ -25,17 +25,18 @@ void RtxUpscaler::Destroy () {
     output11.Reset();
     input12.Reset();
     output12.Reset();
-    in_w = in_h = W = H = 0;
+    in_w = in_h = W = H = doing = 0;
 }
 
-bool RtxUpscaler::Share (ID3D12Device *dev, int w, int h, ComPtr<ID3D12Resource> &r12, ComPtr<ID3D11Texture2D> &r11) {
+bool RtxUpscaler::Share (ID3D12Device *dev, int w, int h, DXGI_FORMAT format, ComPtr<ID3D12Resource> &r12,
+                         ComPtr<ID3D11Texture2D> &r11) {
     D3D12_HEAP_PROPERTIES heap = { D3D12_HEAP_TYPE_DEFAULT };
     D3D12_RESOURCE_DESC d = {};
     d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
     d.Width = (UINT64) w;
     d.Height = (UINT) h;
     d.DepthOrArraySize = d.MipLevels = 1;
-    d.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    d.Format = format;
     d.SampleDesc.Count = 1;
     d.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
     HANDLE handle = nullptr;
@@ -47,11 +48,13 @@ bool RtxUpscaler::Share (ID3D12Device *dev, int w, int h, ComPtr<ID3D12Resource>
     return SUCCEEDED(hr);
 }
 
-/* NVIDIA's extension of the video processor, as used by Chromium and mpv */
-bool RtxUpscaler::SetSuperResolution (bool on) {
-    static const GUID nvidia = { 0xd43ce1b3, 0x1f4b, 0x48ac, { 0xba, 0xee, 0xc3, 0xc2, 0x53, 0x75, 0xe6, 0xf7 } };
-    struct { UINT version, method, enable; } data = { 1, 2, on };
-    return SUCCEEDED(video_context->VideoProcessorSetStreamExtension(processor.Get(), 0, &nvidia, sizeof(data), &data));
+/* NVIDIA's extensions of the video processor, as used by Chromium and mpv */
+bool RtxUpscaler::Set (int effect, bool on) {
+    static const GUID super_resolution = { 0xd43ce1b3, 0x1f4b, 0x48ac, { 0xba, 0xee, 0xc3, 0xc2, 0x53, 0x75, 0xe6, 0xf7 } },
+                      true_hdr = { 0xfdd62bb4, 0x620b, 0x4fd7, { 0x9a, 0xb3, 0x1e, 0x59, 0xd0, 0xd5, 0x44, 0xb3 } };
+    struct { UINT version, method, enable; } data = { effect == HDR ? 4u : 1u, effect == HDR ? 3u : 2u, on };
+    return SUCCEEDED(video_context->VideoProcessorSetStreamExtension(processor.Get(), 0, effect == HDR ? &true_hdr : &super_resolution,
+                                                                     sizeof(data), &data));
 }
 
 bool RtxUpscaler::Blit () {
@@ -61,8 +64,9 @@ bool RtxUpscaler::Blit () {
     return SUCCEEDED(video_context->VideoProcessorBlt(processor.Get(), output_view.Get(), 0, 1, &stream));
 }
 
-bool RtxUpscaler::Create (ID3D12Device *dev, int w, int h, int out_w, int out_h) {
+bool RtxUpscaler::Create (ID3D12Device *dev, int w, int h, int out_w, int out_h, int what) {
     Destroy();
+    refused = 0;
     if (!dev11) {
         ComPtr<IDXGIFactory4> factory;
         ComPtr<IDXGIAdapter1> adapter;
@@ -95,7 +99,9 @@ bool RtxUpscaler::Create (ID3D12Device *dev, int w, int h, int out_w, int out_h)
     iv.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
     D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC ov = {};
     ov.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
-    if (!Share(dev, w, h, input12, input11) || !Share(dev, out_w, out_h, output12, output11) ||
+    const DXGI_FORMAT sdr = DXGI_FORMAT_R8G8B8A8_UNORM;
+    if (!Share(dev, w, h, sdr, input12, input11) ||
+        !Share(dev, out_w, out_h, what & HDR ? DXGI_FORMAT_R10G10B10A2_UNORM : sdr, output12, output11) ||
         FAILED(video->CreateVideoProcessorEnumerator(&cd, &enumerator)) ||
         FAILED(video->CreateVideoProcessor(enumerator.Get(), 0, &processor)) ||
         FAILED(video->CreateVideoProcessorInputView(input11.Get(), enumerator.Get(), &iv, &input_view)) ||
@@ -105,23 +111,30 @@ bool RtxUpscaler::Create (ID3D12Device *dev, int w, int h, int out_w, int out_h)
     }
     video_context->VideoProcessorSetStreamAutoProcessingMode(processor.Get(), 0, FALSE);
     video_context->VideoProcessorSetStreamColorSpace1(processor.Get(), 0, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
-    video_context->VideoProcessorSetOutputColorSpace1(processor.Get(), DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
+    video_context->VideoProcessorSetOutputColorSpace1(processor.Get(), what & HDR ? DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
+                                                                                  : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
     in_w = w;
     in_h = h;
     W = out_w;
     H = out_h;
-    if (proven ? !SetSuperResolution(true) : !Works()) {
-        Destroy();
-        return false;
+    for (int effect : { HDR, ENLARGE }) {
+        if (!(what & effect)) continue;
+        if (proven & effect ? !Set(effect, true) : !Works(effect)) {
+            Destroy();
+            refused = effect;
+            return false;
+        }
+        proven |= effect;
     }
-    return ready = proven = true;
+    doing = what;
+    return ready = true;
 }
 
-std::atomic<bool> RtxUpscaler::proven{false};
+std::atomic<int> RtxUpscaler::proven{0};
 
-/* The driver accepts the request even when it will not do it (older card, switched off in NVIDIA's settings): enlarge
+/* The driver accepts the request even when it will not do it (older card, switched off in NVIDIA's settings): convert
  * a drawn picture without and with it, and see whether anything changes. */
-bool RtxUpscaler::Works () {
+bool RtxUpscaler::Works (int effect) {
     std::vector<unsigned> picture((size_t) in_w * (size_t) in_h);
     for (int y = 0; y < in_h; y++)
         for (int x = 0; x < in_w; x++) {
@@ -140,7 +153,7 @@ bool RtxUpscaler::Works () {
     std::vector<unsigned char> plain;
     long long change = 0;
     for (int on = 0; on < 2; on++) {
-        if (!SetSuperResolution(on)) return false;
+        if (!Set(effect, on)) return false;
         for (int i = 0; i < 2; i++)
             if (!Blit()) return false;
         D3D11_BOX box = { (UINT) W / 2 - 64, (UINT) H / 2 - 64, 0, (UINT) W / 2 + 64, (UINT) H / 2 + 64, 1 };

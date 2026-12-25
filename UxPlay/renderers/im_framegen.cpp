@@ -132,11 +132,13 @@ void FrameGeneration::Restart () {
     rate_generated = generated;
 }
 
-bool FrameGeneration::CreateGenerator (ID3D12Device *dev, IDXGISwapChain4 *swap, int w, int h) {
+bool FrameGeneration::CreateGenerator (ID3D12Device *dev, IDXGISwapChain4 *swap, int w, int h, bool hdr_pictures) {
+    hdr = hdr_pictures;
     static const char *wanted = getenv("IM_FRAMEGEN");              /* "fsr": never our own, to compare */
     flow = !(wanted && !strcmp(wanted, "fsr")) && motion.Create(dev, w, h);
     for (auto &t : shown) {
-        if (flow && !(t = im_texture(dev, w, h, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_NONE, IM_SHADER_READ))) flow = false;
+        if (flow && !(t = im_texture(dev, w, h, hdr ? DXGI_FORMAT_R10G10B10A2_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM,
+                                      D3D12_RESOURCE_FLAG_NONE, IM_SHADER_READ))) flow = false;
     }
     /* With our own frames AMD's generator only carries the settings to its swap chain: the smallest will do.
      * FSR gets a small "rendered" picture too: there is nothing in it (see below), and it costs less. */
@@ -145,10 +147,10 @@ bool FrameGeneration::CreateGenerator (ID3D12Device *dev, IDXGISwapChain4 *swap,
     height = flow ? 64 : std::min(h, 540);
     ffxCreateContextDescFrameGeneration cd = {};
     cd.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION;
-    cd.flags = 0;
+    cd.flags = hdr ? FFX_FRAMEGENERATION_ENABLE_HIGH_DYNAMIC_RANGE : 0;
     cd.displaySize = { gw, gh };
     cd.maxRenderSize = { (uint32_t) width, (uint32_t) height };
-    cd.backBufferFormat = FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM;
+    cd.backBufferFormat = hdr ? FFX_API_SURFACE_FORMAT_R10G10B10A2_UNORM : FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM;
     ffxCreateBackendDX12Desc backend = {};
     backend.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_DX12;
     backend.device = dev;
@@ -310,7 +312,7 @@ void FrameGeneration::Prepare (ID3D12GraphicsCommandList *list, IDXGISwapChain4 
         area = picture;
         if (reset) motion.SceneCut();
         reset = false;
-        motion.RecordInput(list, now);
+        motion.RecordInput(list, now, hdr ? 1.4f : 1.0f);
         searching = true;
     } else if (generating) {
         ffxDispatchDescFrameGenerationPrepareV2 prep = {};

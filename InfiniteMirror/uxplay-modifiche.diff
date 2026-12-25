@@ -463,7 +463,7 @@ index 648ee01..e39b6b9 100644
          }
  
 diff --git a/renderers/CMakeLists.txt b/renderers/CMakeLists.txt
-index 01a4eed..613a5d2 100644
+index 01a4eed..87dee75 100644
 --- a/renderers/CMakeLists.txt
 +++ b/renderers/CMakeLists.txt
 @@ -49,10 +49,43 @@ add_library( renderers
@@ -492,7 +492,7 @@ index 01a4eed..613a5d2 100644
 +  pkg_check_modules( GSTD3D12 gstreamer-d3d12-1.0>=1.26 )
 +  if ( GSTD3D12_FOUND )
 +    target_sources( renderers PRIVATE im_sink.cpp im_present.cpp im_window.cpp im_d3d12.cpp im_fsr1.cpp im_framegen.cpp im_motion.cpp
-+                    im_rtxvsr.cpp im_dlssnr.cpp im_nrtest.cpp )
++                    im_rtxvsr.cpp im_hdr.cpp im_dlssnr.cpp im_nrtest.cpp )
 +    # AMD FSR 1 (MIT): the shader sources are compiled at run time, so embed them as strings
 +    set( IM_FSR1_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../third_party/fsr1 )
 +    set_property( DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${IM_FSR1_DIR}/ffx_a.h ${IM_FSR1_DIR}/ffx_fsr1.h )
@@ -3569,10 +3569,10 @@ index 0000000..62da86d
 +#endif
 diff --git b/renderers/im_framegen.cpp b/renderers/im_framegen.cpp
 new file mode 100644
-index 0000000..63d23b0
+index 0000000..a2884a6
 --- /dev/null
 +++ b/renderers/im_framegen.cpp
-@@ -0,0 +1,363 @@
+@@ -0,0 +1,365 @@
 +/*
 + * Infinite Mirror - AMD FSR 3 frame generation (see im_framegen.h).
 + *
@@ -3707,11 +3707,13 @@ index 0000000..63d23b0
 +    rate_generated = generated;
 +}
 +
-+bool FrameGeneration::CreateGenerator (ID3D12Device *dev, IDXGISwapChain4 *swap, int w, int h) {
++bool FrameGeneration::CreateGenerator (ID3D12Device *dev, IDXGISwapChain4 *swap, int w, int h, bool hdr_pictures) {
++    hdr = hdr_pictures;
 +    static const char *wanted = getenv("IM_FRAMEGEN");              /* "fsr": never our own, to compare */
 +    flow = !(wanted && !strcmp(wanted, "fsr")) && motion.Create(dev, w, h);
 +    for (auto &t : shown) {
-+        if (flow && !(t = im_texture(dev, w, h, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_NONE, IM_SHADER_READ))) flow = false;
++        if (flow && !(t = im_texture(dev, w, h, hdr ? DXGI_FORMAT_R10G10B10A2_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM,
++                                      D3D12_RESOURCE_FLAG_NONE, IM_SHADER_READ))) flow = false;
 +    }
 +    /* With our own frames AMD's generator only carries the settings to its swap chain: the smallest will do.
 +     * FSR gets a small "rendered" picture too: there is nothing in it (see below), and it costs less. */
@@ -3720,10 +3722,10 @@ index 0000000..63d23b0
 +    height = flow ? 64 : std::min(h, 540);
 +    ffxCreateContextDescFrameGeneration cd = {};
 +    cd.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION;
-+    cd.flags = 0;
++    cd.flags = hdr ? FFX_FRAMEGENERATION_ENABLE_HIGH_DYNAMIC_RANGE : 0;
 +    cd.displaySize = { gw, gh };
 +    cd.maxRenderSize = { (uint32_t) width, (uint32_t) height };
-+    cd.backBufferFormat = FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM;
++    cd.backBufferFormat = hdr ? FFX_API_SURFACE_FORMAT_R10G10B10A2_UNORM : FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM;
 +    ffxCreateBackendDX12Desc backend = {};
 +    backend.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_DX12;
 +    backend.device = dev;
@@ -3885,7 +3887,7 @@ index 0000000..63d23b0
 +        area = picture;
 +        if (reset) motion.SceneCut();
 +        reset = false;
-+        motion.RecordInput(list, now);
++        motion.RecordInput(list, now, hdr ? 1.4f : 1.0f);
 +        searching = true;
 +    } else if (generating) {
 +        ffxDispatchDescFrameGenerationPrepareV2 prep = {};
@@ -3938,10 +3940,10 @@ index 0000000..63d23b0
 +}
 diff --git b/renderers/im_framegen.h b/renderers/im_framegen.h
 new file mode 100644
-index 0000000..14c0ff8
+index 0000000..41a5b32
 --- /dev/null
 +++ b/renderers/im_framegen.h
-@@ -0,0 +1,78 @@
+@@ -0,0 +1,79 @@
 +/*
 + * Infinite Mirror - frame generation: a picture in between every two that arrive.
 + *
@@ -3975,7 +3977,7 @@ index 0000000..14c0ff8
 +    ComPtr<IDXGISwapChain4> CreateSwapChain (IDXGIFactory2 *factory, ID3D12CommandQueue *queue, HWND hwnd,
 +                                             DXGI_SWAP_CHAIN_DESC1 desc, std::string &why);
 +    /* the generator, for back buffers of w x h (again after every resize) */
-+    bool CreateGenerator (ID3D12Device *dev, IDXGISwapChain4 *swap, int w, int h);
++    bool CreateGenerator (ID3D12Device *dev, IDXGISwapChain4 *swap, int w, int h, bool hdr);
 +    void DestroyGenerator (IDXGISwapChain4 *swap);
 +    /* after DestroyGenerator and once the back buffers are released */
 +    void DestroySwapChain ();
@@ -3994,6 +3996,7 @@ index 0000000..14c0ff8
 +
 +private:
 +    ffxContext swap_ctx = nullptr, fg_ctx = nullptr;
++    bool hdr = false;                  /* the pictures are RGB10A2 with the PQ curve, not RGBA8 */
 +    bool flow = false;                 /* frames made by MotionEstimator; otherwise by FSR 3 */
 +    MotionEstimator motion;
 +    ComPtr<ID3D12Resource> shown[2];   /* the last two pictures sent to the screen */
@@ -4140,6 +4143,237 @@ index 0000000..40508ef
 +
 +private:
 +    ComPtr<ID3D12PipelineState> easu, rcas;
++};
++
++#endif
+diff --git b/renderers/im_hdr.cpp b/renderers/im_hdr.cpp
+new file mode 100644
+index 0000000..b3a2f6c
+--- /dev/null
++++ b/renderers/im_hdr.cpp
+@@ -0,0 +1,166 @@
++/*
++ * Infinite Mirror - SDR to HDR (see im_hdr.h).
++ *
++ * This program is free software; you can redistribute it and/or modify it under the terms of the
++ * GNU General Public License as published by the Free Software Foundation; either version 3 of the
++ * License, or (at your option) any later version.
++ */
++
++#include "im_hdr.h"
++
++#include <algorithm>
++#include <string.h>
++#include <vector>
++
++/* ------------------------------------------------------------------ the screen */
++
++/* what the "SDR content brightness" slider of Windows stands at */
++static float sdr_white (const wchar_t *device) {
++    UINT32 np = 0, nm = 0;
++    if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &np, &nm) != ERROR_SUCCESS) return 200;
++    std::vector<DISPLAYCONFIG_PATH_INFO> paths(np);
++    std::vector<DISPLAYCONFIG_MODE_INFO> modes(nm);
++    if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &np, paths.data(), &nm, modes.data(), NULL) != ERROR_SUCCESS) return 200;
++    for (UINT32 i = 0; i < np; i++) {
++        DISPLAYCONFIG_SOURCE_DEVICE_NAME name = {};
++        name.header = { DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, sizeof(name), paths[i].sourceInfo.adapterId, paths[i].sourceInfo.id };
++        if (DisplayConfigGetDeviceInfo(&name.header) != ERROR_SUCCESS || wcscmp(name.viewGdiDeviceName, device)) continue;
++        DISPLAYCONFIG_SDR_WHITE_LEVEL level = {};
++        level.header = { DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL, sizeof(level), paths[i].targetInfo.adapterId, paths[i].targetInfo.id };
++        if (DisplayConfigGetDeviceInfo(&level.header) == ERROR_SUCCESS && level.SDRWhiteLevel) return (float) level.SDRWhiteLevel * 80 / 1000;
++    }
++    return 200;
++}
++
++HdrScreen im_hdr_screen (HWND hwnd) {
++    HdrScreen s;
++    HMONITOR monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
++    ComPtr<IDXGIFactory1> factory;             /* a new one each time: an old one does not see changes */
++    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) return s;
++    ComPtr<IDXGIAdapter1> adapter;
++    for (UINT i = 0; factory->EnumAdapters1(i, adapter.ReleaseAndGetAddressOf()) == S_OK; i++) {
++        ComPtr<IDXGIOutput> output;
++        for (UINT j = 0; adapter->EnumOutputs(j, output.ReleaseAndGetAddressOf()) == S_OK; j++) {
++            ComPtr<IDXGIOutput6> output6;
++            DXGI_OUTPUT_DESC1 d;
++            if (FAILED(output.As(&output6)) || FAILED(output6->GetDesc1(&d)) || d.Monitor != monitor) continue;
++            s.on = d.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
++            s.peak = d.MaxLuminance;
++            s.white = sdr_white(d.DeviceName);
++            return s;
++        }
++    }
++    return s;
++}
++
++/* ------------------------------------------------------------------ the converter */
++
++static const int kGlowW = 80, kGlowH = 45;
++
++/* glow: brightness of the picture, 64 samples for each of its few pixels;
++ * convert: more light only where a pixel is much brighter than what surrounds it */
++static const char kShaders[] =
++    "Texture2D<float4> t0 : register(t0); Texture2D<float4> t1 : register(t1); RWTexture2D<float4> u0 : register(u0);\n"
++    "SamplerState s : register(s0);\n"
++    "cbuffer C : register(b0) { float2 texel; float white; float peak; };\n"
++    "static const float3 kY = float3(0.2126, 0.7152, 0.0722);\n"
++    "[numthreads(8, 8, 1)] void glow(uint3 id : SV_DispatchThreadID) {\n"
++    "  float sum = 0;\n"
++    "  for (int y = 0; y < 8; y++) for (int x = 0; x < 8; x++)\n"
++    "    sum += dot(pow(abs(t0.SampleLevel(s, (id.xy + (float2(x, y) + 0.5) / 8) * texel, 0).rgb), 2.2), kY);\n"
++    "  u0[id.xy] = sum / 64; }\n"
++    "float3 pq(float3 nits) { float3 y = pow(saturate(nits / 10000), 0.1593017578125);\n"
++    "  return pow((0.8359375 + 18.8515625 * y) / (1 + 18.6875 * y), 78.84375); }\n"
++    "[numthreads(8, 8, 1)] void convert(uint3 id : SV_DispatchThreadID) {\n"
++    "  float2 uv = (id.xy + 0.5) * texel;\n"
++    "  float3 c = pow(abs(t0.Load(int3(id.xy, 0)).rgb), 2.2);\n"
++    "  float around = 0, sum = 0; float2 size; t1.GetDimensions(size.x, size.y);\n"
++    "  for (int y = -2; y <= 2; y++) for (int x = -2; x <= 2; x++) {\n"
++    "    float w = exp(-(x * x + y * y) / 4.0); sum += w;\n"
++    "    around += w * t1.SampleLevel(s, uv + float2(x, y) * 1.5 / size, 0).r; }\n"
++    "  float shine = lerp(dot(c, kY), max(c.r, max(c.g, c.b)), 0.5);\n"
++    "  float calm = 1 - 0.75 * smoothstep(0.3, 0.9, around / sum);\n"
++    "  c *= white * (1 + (peak / white - 1) * shine * shine * shine * calm);\n"
++    "  static const float3x3 to2020 = { 0.6274, 0.3293, 0.0433, 0.0691, 0.9195, 0.0114, 0.0164, 0.0880, 0.8956 };\n"
++    /* the finer steps of HDR would show those of the 8 bit picture: half a step of noise hides them */
++    "  float n = frac(52.9829189 * frac(dot(float2(id.xy), float2(0.06711056, 0.00583715)))) - 0.5;\n"
++    "  float3 o = pq(mul(to2020, c));\n"
++    "  u0[id.xy] = float4(o + (o > 0) * n / 1023, 1); }\n";
++
++bool HdrConverter::Create (ID3D12Device *d) {
++    Destroy();
++    dev = d;
++    D3D12_DESCRIPTOR_RANGE r[2] = { { D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 2, 0, 0, 0 }, { D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0, 2 } };
++    D3D12_ROOT_PARAMETER p[2] = {};
++    p[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
++    p[0].DescriptorTable = { 2, r };
++    p[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
++    p[1].Constants.Num32BitValues = 4;
++    D3D12_STATIC_SAMPLER_DESC sampler = {};
++    sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
++    sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
++    sampler.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
++    sampler.MaxLOD = D3D12_FLOAT32_MAX;
++    D3D12_ROOT_SIGNATURE_DESC rs = { 2, p, 1, &sampler, D3D12_ROOT_SIGNATURE_FLAG_NONE };
++    ComPtr<ID3DBlob> blob;
++    if (FAILED(D3D12SerializeRootSignature(&rs, D3D_ROOT_SIGNATURE_VERSION_1, &blob, NULL)) ||
++        FAILED(dev->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&root)))) return false;
++    for (int i = 0; i < 2; i++) {
++        ComPtr<ID3DBlob> code = im_shader(kShaders, sizeof(kShaders) - 1, i ? "convert" : "glow", "cs_5_0");
++        if (!code) return false;
++        D3D12_COMPUTE_PIPELINE_STATE_DESC pd = {};
++        pd.pRootSignature = root.Get();
++        pd.CS = { code->GetBufferPointer(), code->GetBufferSize() };
++        if (FAILED(dev->CreateComputePipelineState(&pd, IID_PPV_ARGS((i ? pso_convert : pso_glow).ReleaseAndGetAddressOf())))) return false;
++    }
++    D3D12_DESCRIPTOR_HEAP_DESC hd = { D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, kSets * 3, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0 };
++    descriptor_size = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
++    if (FAILED(dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&heap)))) return false;
++    glow = im_texture(dev, kGlowW, kGlowH, DXGI_FORMAT_R16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, IM_SHADER_READ);
++    return ready = glow != nullptr;
++}
++
++void HdrConverter::Destroy () {
++    ready = false;
++    W = H = 0;
++    glow.Reset();
++    output.Reset();
++}
++
++bool HdrConverter::Resize (int w, int h) {
++    output = im_texture(dev, w, h, DXGI_FORMAT_R10G10B10A2_UNORM, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, IM_SHADER_READ);
++    W = w;
++    H = h;
++    return output != nullptr;
++}
++
++void HdrConverter::Pass (ID3D12GraphicsCommandList *list, ID3D12PipelineState *pso, ID3D12Resource *a, ID3D12Resource *b,
++                         ID3D12Resource *to, int w, int h, const float *more) {
++    D3D12_CPU_DESCRIPTOR_HANDLE c = heap->GetCPUDescriptorHandleForHeapStart();
++    D3D12_GPU_DESCRIPTOR_HANDLE g = heap->GetGPUDescriptorHandleForHeapStart();
++    c.ptr += (SIZE_T) set * 3 * descriptor_size;
++    g.ptr += (UINT64) set * 3 * descriptor_size;
++    set = (set + 1) % kSets;
++    for (ID3D12Resource *t : { a, b }) {
++        dev->CreateShaderResourceView(t, NULL, c);
++        c.ptr += descriptor_size;
++    }
++    dev->CreateUnorderedAccessView(to, NULL, NULL, c);
++    const float constants[4] = { 1.0f / (float) w, 1.0f / (float) h, more[0], more[1] };
++    im_barrier(list, to, IM_SHADER_READ, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
++    list->SetComputeRootSignature(root.Get());
++    list->SetDescriptorHeaps(1, heap.GetAddressOf());
++    list->SetPipelineState(pso);
++    list->SetComputeRootDescriptorTable(0, g);
++    list->SetComputeRoot32BitConstants(1, 4, constants, 0);
++    list->Dispatch((UINT) (w + 7) / 8, (UINT) (h + 7) / 8, 1);
++    im_barrier(list, to, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, IM_SHADER_READ);
++}
++
++void HdrConverter::Convert (ID3D12GraphicsCommandList *list, ID3D12Resource *picture, const HdrScreen &screen) {
++    /* more than three times white looks unnatural, more than 1000 nits is only tiring */
++    const float white = std::max(80.0f, screen.white);
++    const float more[2] = { white, std::max(white, std::min({ screen.peak, 1000.0f, 3 * white })) };
++    Pass(list, pso_glow.Get(), picture, picture, glow.Get(), kGlowW, kGlowH, more);
++    Pass(list, pso_convert.Get(), picture, glow.Get(), output.Get(), W, H, more);
++}
+diff --git b/renderers/im_hdr.h b/renderers/im_hdr.h
+new file mode 100644
+index 0000000..9921be7
+--- /dev/null
++++ b/renderers/im_hdr.h
+@@ -0,0 +1,53 @@
++/*
++ * Infinite Mirror - SDR to HDR, for screens with HDR switched on in Windows.
++ *
++ * On RTX cards NVIDIA's driver does it (RTX Video HDR, see im_rtxvsr.h). Everywhere else this converter: the picture
++ * keeps the brightness Windows gives to SDR, and what shines in it (lamps, sky, reflections) goes further, up to what
++ * the screen can show. Large bright areas - a menu, a white page - stay calm: they are meant to be white, not to dazzle.
++ *
++ * This program is free software; you can redistribute it and/or modify it under the terms of the
++ * GNU General Public License as published by the Free Software Foundation; either version 3 of the
++ * License, or (at your option) any later version.
++ */
++
++#ifndef IM_HDR_H
++#define IM_HDR_H
++
++#include "im_d3d12.h"
++
++/* the screen the window is on; brightness in nits (cd/m2) */
++struct HdrScreen {
++    bool on = false;                       /* HDR is switched on in Windows */
++    float peak = 0;                        /* the brightest it can show */
++    float white = 200;                     /* how bright Windows shows SDR white on it */
++};
++HdrScreen im_hdr_screen (HWND hwnd);
++
++class HdrConverter {
++public:
++    bool Create (ID3D12Device *dev);
++    void Destroy ();
++    bool Ready () const { return ready; }
++    /* RGBA8 (BT.709) of w x h, readable by shaders -> Output(): RGB10A2, BT.2020 with the PQ curve, readable by shaders.
++     * Leaves its own descriptor heap and root signature on the list. New sizes need an idle queue: see Fits(). */
++    bool Fits (int w, int h) const { return output && W == w && H == h; }
++    bool Resize (int w, int h);
++    void Convert (ID3D12GraphicsCommandList *list, ID3D12Resource *picture, const HdrScreen &screen);
++    ID3D12Resource *Output () const { return output.Get(); }
++
++private:
++    static const UINT kSets = 8;               /* two passes for each picture in flight */
++    bool ready = false;
++    ID3D12Device *dev = nullptr;
++    int W = 0, H = 0;
++    UINT set = 0, descriptor_size = 0;
++    ComPtr<ID3D12RootSignature> root;
++    ComPtr<ID3D12PipelineState> pso_glow, pso_convert;
++    ComPtr<ID3D12DescriptorHeap> heap;
++    ComPtr<ID3D12Resource> glow, output;       /* glow: how bright the surroundings are, very small */
++
++    void Pass (ID3D12GraphicsCommandList *list, ID3D12PipelineState *pso, ID3D12Resource *a, ID3D12Resource *b,
++               ID3D12Resource *to, int w, int h, const float *more);
 +};
 +
 +#endif
@@ -4739,7 +4973,7 @@ index 0000000..966afae
 +#endif
 diff --git b/renderers/im_motion.cpp b/renderers/im_motion.cpp
 new file mode 100644
-index 0000000..e65a8d3
+index 0000000..cd45c55
 --- /dev/null
 +++ b/renderers/im_motion.cpp
 @@ -0,0 +1,275 @@
@@ -4773,7 +5007,7 @@ index 0000000..e65a8d3
 +    "  float2 uv = (id.xy + 0.5) * texel, q = texel * 0.25;\n"
 +    "  float3 c = t0.SampleLevel(s, uv - q, 0).rgb + t0.SampleLevel(s, uv + q, 0).rgb +\n"
 +    "             t0.SampleLevel(s, uv + float2(q.x, -q.y), 0).rgb + t0.SampleLevel(s, uv + float2(-q.x, q.y), 0).rgb;\n"
-+    "  u0[id.xy] = dot(c, float3(0.299, 0.587, 0.114) * 0.25); }\n"
++    "  u0[id.xy] = dot(c, float3(0.299, 0.587, 0.114) * 0.25) * more.x; }\n"
 +    /* t0 = new, t1 = last, t3 = vectors of the blocks, new -> last; more.x = block size */
 +    "static const float2 kTaps[13] = { {0,0}, {1,0}, {-1,0}, {0,1}, {0,-1}, {2,2}, {-2,2}, {2,-2}, {-2,-2}, {4,0}, {-4,0}, {0,4}, {0,-4} };\n"
 +    "void attempt(float2 uv, float2 mv, float wide, float cost, inout float2 best, inout float least) {\n"
@@ -4950,10 +5184,10 @@ index 0000000..e65a8d3
 +    list->Dispatch((UINT) (w + 7) / 8, (UINT) (h + 7) / 8, 1);
 +}
 +
-+void MotionEstimator::RecordInput (ID3D12GraphicsCommandList *list, ID3D12Resource *picture) {
++void MotionEstimator::RecordInput (ID3D12GraphicsCommandList *list, ID3D12Resource *picture, float gain) {
 +    frame++;
 +    ID3D12Resource *now = luma[frame & 1].Get(), *srv[SRVS] = { picture };
-+    const float more[6] = {};
++    const float more[6] = { gain };
 +    im_barrier(list, now, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 +    Pass(list, 0, pso_luma.Get(), srv, now, DXGI_FORMAT_R8_UNORM, width, height, more);
 +    im_barrier(list, now, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
@@ -5020,10 +5254,10 @@ index 0000000..e65a8d3
 +}
 diff --git b/renderers/im_motion.h b/renderers/im_motion.h
 new file mode 100644
-index 0000000..9d3c31f
+index 0000000..b8dd01d
 --- /dev/null
 +++ b/renderers/im_motion.h
-@@ -0,0 +1,74 @@
+@@ -0,0 +1,75 @@
 +/*
 + * Infinite Mirror - motion between consecutive pictures, measured by the graphics card's motion search hardware
 + * (Direct3D 12 video motion estimation: NVIDIA's optical flow / encoder engine, and the like of other vendors),
@@ -5051,8 +5285,9 @@ index 0000000..9d3c31f
 +    void Destroy ();
 +    bool Ready () const { return ready; }
 +
-+    /* list must be a direct or compute one; picture must be readable by shaders; heaps and pipeline are changed */
-+    void RecordInput (ID3D12GraphicsCommandList *list, ID3D12Resource *picture);
++    /* list must be a direct or compute one; picture must be readable by shaders; heaps and pipeline are changed.
++     * gain: makes up for the flatter curve of HDR pictures */
++    void RecordInput (ID3D12GraphicsCommandList *list, ID3D12Resource *picture, float gain);
 +    /* queue: where the list with RecordInput() went; what follows on it waits for the search */
 +    bool Estimate (ID3D12CommandQueue *queue);
 +    /* the next picture has nothing to do with the last one */
@@ -5624,10 +5859,10 @@ index 0000000..78da719
 +}
 diff --git b/renderers/im_present.cpp b/renderers/im_present.cpp
 new file mode 100644
-index 0000000..1ed2dc1
+index 0000000..973ac58
 --- /dev/null
 +++ b/renderers/im_present.cpp
-@@ -0,0 +1,634 @@
+@@ -0,0 +1,737 @@
 +/*
 + * Infinite Mirror - Direct3D 12 video presenter (see im_present.h).
 + *
@@ -5719,12 +5954,7 @@ index 0000000..1ed2dc1
 +    pd.RasterizerState.DepthClipEnable = TRUE;
 +    pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
 +    pd.NumRenderTargets = 1;
-+    pd.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
 +    pd.SampleDesc.Count = 1;
-+    if (FAILED(dev->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&pso)))) {
-+        GST_ERROR("pipeline state failed");
-+        return false;
-+    }
 +    /* render targets: back buffers, then the upscaled picture */
 +    D3D12_DESCRIPTOR_HEAP_DESC hd = { D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, SRV_COUNT, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0 };
 +    if (FAILED(dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&srv_heap)))) return false;
@@ -5732,6 +5962,17 @@ index 0000000..1ed2dc1
 +    if (FAILED(dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&rtv_heap)))) return false;
 +    rtv_size = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
 +    srv_size = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
++    return CreateDrawing();
++}
++
++/* what depends on the format of the back buffers */
++bool Presenter::CreateDrawing () {
++    pipeline_desc.RTVFormats[0] = BackFormat();
++    if (FAILED(dev->CreateGraphicsPipelineState(&pipeline_desc, IID_PPV_ARGS(pso.ReleaseAndGetAddressOf())))) {
++        GST_ERROR("pipeline state failed");
++        return false;
++    }
++    upscaled.Reset();
 +    if (want.upscaling && !fsr1.Create(dev, pipeline_desc)) im_report("@@UPSCALE unavailable shader");
 +    return true;
 +}
@@ -5783,7 +6024,8 @@ index 0000000..1ed2dc1
 +        MotionEstimator motion;
 +        motion.Create(p.dev, 1920, 1080);
 +    }
-+    if (o.upscaling && o.rtx) p.rtx.Create(p.dev, 1280, 720, 1920, 1080);
++    if (o.upscaling && o.rtx) p.rtx.Create(p.dev, 1280, 720, 1920, 1080, RtxUpscaler::ENLARGE);
++    if (o.hdr) p.rtx.Create(p.dev, 1280, 720, 1920, 1080, RtxUpscaler::HDR);
 +}
 +
 +Presenter::~Presenter () {
@@ -5796,6 +6038,7 @@ index 0000000..1ed2dc1
 +        src.Reset();
 +        upscaled.Reset();
 +        rtx.Destroy();
++        hdr.Destroy();
 +        for (int i = 0; i < kAllocators; i++) gst_clear_buffer(&held[i]);
 +    }
 +    window.Close();
@@ -5825,7 +6068,7 @@ index 0000000..1ed2dc1
 +    DXGI_SWAP_CHAIN_DESC1 desc = {};
 +    desc.Width = w;
 +    desc.Height = h;
-+    desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
++    desc.Format = BackFormat();
 +    desc.SampleDesc.Count = 1;
 +    desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
 +    desc.BufferCount = kBuffers;
@@ -5853,10 +6096,11 @@ index 0000000..1ed2dc1
 +        if (waitable) WaitForSingleObjectEx(waitable, 100, FALSE);   /* it starts signalled; see Present() */
 +    }
 +    factory->MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
++    SetColours();
 +    bb_w = w;
 +    bb_h = h;
 +    if (!GetBuffers()) return false;
-+    if (fg.OwnsSwapChain() && !fg.CreateGenerator(dev, swap.Get(), w, h)) {
++    if (fg.OwnsSwapChain() && !fg.CreateGenerator(dev, swap.Get(), w, h, hdr_on)) {
 +        /* keep AMD's swap chain: it presents normally while generation is off */
 +        im_report("@@FG unavailable the frame generation context could not be created on this GPU");
 +    }
@@ -5882,14 +6126,61 @@ index 0000000..1ed2dc1
 +    WaitIdle();
 +    fg.DestroyGenerator(swap.Get());
 +    for (UINT i = 0; i < kBuffers; i++) back[i].Reset();
-+    HRESULT hr = swap->ResizeBuffers(kBuffers, w, h, DXGI_FORMAT_R8G8B8A8_UNORM, swap_flags);
++    HRESULT hr = swap->ResizeBuffers(kBuffers, w, h, BackFormat(), swap_flags);
 +    if (FAILED(hr)) {
 +        GST_WARNING("ResizeBuffers failed: 0x%08lx", (unsigned long) hr);
 +    } else {
 +        bb_w = w;
 +        bb_h = h;
++        SetColours();
 +    }
-+    if (GetBuffers() && fg.OwnsSwapChain()) fg.CreateGenerator(dev, swap.Get(), bb_w, bb_h);
++    if (GetBuffers() && fg.OwnsSwapChain()) fg.CreateGenerator(dev, swap.Get(), bb_w, bb_h, hdr_on);
++}
++
++void Presenter::SetColours () {
++    if (hdr_on && FAILED(swap->SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020)))
++        GST_WARNING("the swap chain does not take the HDR10 colour space");
++}
++
++void Presenter::RebuildSwapChain () {
++    int w = bb_w > 0 ? bb_w : std::max(window.Width(), 1), h = bb_h > 0 ? bb_h : std::max(window.Height(), 1);
++    WaitIdle();
++    ReleaseSwapChain();
++    if (!CreateSwapChain(w, h)) {
++        GST_ERROR("could not rebuild the swap chain");
++        if (want.frame_generation) im_report("@@FG unavailable the video window could not be rebuilt");
++    }
++}
++
++/* HDR as long as it is wanted and the screen has it switched on: that may change while the video plays, in Windows or
++ * by moving the window to another screen */
++void Presenter::FollowScreen () {
++    if (want.hdr && screen_check-- <= 0) {
++        screen_check = 60;
++        HMONITOR monitor = MonitorFromWindow(window.Handle(), MONITOR_DEFAULTTONEAREST);
++        if (!screen_factory || !screen_factory->IsCurrent() || monitor != screen_monitor) {
++            screen_monitor = monitor;
++            CreateDXGIFactory1(IID_PPV_ARGS(screen_factory.ReleaseAndGetAddressOf()));
++            screen = im_hdr_screen(window.Handle());
++            const char *test = getenv("IM_HDR");                   /* "sdr": as if HDR were off in Windows */
++            if (test && !strcmp(test, "sdr")) screen.on = false;
++        }
++        if (!screen.on) ReportHdr(0);
++    }
++    const bool now = want.hdr && screen.on;
++    if (now == hdr_on) return;
++    WaitIdle();
++    hdr_on = now;
++    CreateDrawing();
++    RebuildSwapChain();
++}
++
++/* 0 = the screen is not in HDR, 1 = our converter, 2 = RTX Video HDR */
++void Presenter::ReportHdr (int how) {
++    if (how == hdr_reported) return;
++    hdr_reported = how;
++    if (how) im_report("@@HDR on %s %.0f %.0f", how == 2 ? "rtx" : "own", screen.white, screen.peak);
++    else im_report("@@HDR unavailable screen");
 +}
 +
 +/* ------------------------------------------------------------------ textures */
@@ -5914,7 +6205,7 @@ index 0000000..1ed2dc1
 +bool Presenter::EnsureUpscaled (int w, int h) {
 +    if (upscaled && up_w == w && up_h == h) return true;
 +    WaitIdle();
-+    upscaled = im_texture(dev, w, h, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, IM_SHADER_READ);
++    upscaled = im_texture(dev, w, h, BackFormat(), D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, IM_SHADER_READ);
 +    if (!upscaled) return false;
 +    dev->CreateShaderResourceView(upscaled.Get(), NULL, SrvCpu(SRV_UPSCALED));
 +    dev->CreateRenderTargetView(upscaled.Get(), NULL, Rtv(kBuffers));
@@ -5924,18 +6215,28 @@ index 0000000..1ed2dc1
 +}
 +
 +Presenter::Upscaler Presenter::ChooseUpscaler (int w, int h) {
-+    if (!want.upscaling || (w <= src_w && h <= src_h) || w > 8192 || h > 8192) return UP_NONE;
-+    if (want.rtx && src_format == DXGI_FORMAT_R8G8B8A8_UNORM && w <= 4096 && h <= 4096 && w >= 256 && h >= 256 &&
-+        !rtx_failed) {
-+        if (rtx.Ready() && rtx.Fits(src_w, src_h, w, h)) return UP_RTX;
-+        WaitIdle();
-+        if (rtx.Create(dev, src_w, src_h, w, h)) {
-+            dev->CreateShaderResourceView(rtx.Output(), NULL, SrvCpu(SRV_RTX));
-+            return UP_RTX;
-+        }
-+        rtx_failed = true;
++    const int enlarge = RtxUpscaler::ENLARGE, to_hdr = RtxUpscaler::HDR;
++    const bool bigger = want.upscaling && (w > src_w || h > src_h) && w <= 8192 && h <= 8192;
++    rtx_does = 0;
++    if (src_format == DXGI_FORMAT_R8G8B8A8_UNORM) {
++        if (bigger && want.rtx && w <= 4096 && h <= 4096 && w >= 256 && h >= 256) rtx_does |= enlarge;
++        if (hdr_on) rtx_does |= to_hdr;
 +    }
-+    return fsr1.Ready() && EnsureUpscaled(w, h) ? UP_FSR1 : UP_NONE;
++    static const char *wanted = getenv("IM_HDR");                  /* "own": never RTX Video HDR, to compare */
++    if (wanted && !strcmp(wanted, "own")) rtx_failed |= to_hdr;
++    /* RTX does what it can of the two, in one go */
++    while (rtx_does &= ~rtx_failed) {
++        const int out_w = rtx_does & enlarge ? w : src_w, out_h = rtx_does & enlarge ? h : src_h;
++        if (rtx.Ready() && rtx.Fits(src_w, src_h, out_w, out_h, rtx_does)) break;
++        WaitIdle();
++        if (rtx.Create(dev, src_w, src_h, out_w, out_h, rtx_does)) {
++            dev->CreateShaderResourceView(rtx.Output(), NULL, SrvCpu(SRV_RTX));
++            break;
++        }
++        rtx_failed |= rtx.Refused() ? rtx.Refused() : rtx_does;
++    }
++    if (rtx_does & enlarge) return UP_RTX;
++    return bigger && fsr1.Ready() && EnsureUpscaled(w, h) ? UP_FSR1 : UP_NONE;
 +}
 +
 +/* the decoder's texture is only borrowed: copy it, and keep its buffer until the copy has run */
@@ -5962,6 +6263,8 @@ index 0000000..1ed2dc1
 +/* draws the last frame (after copying the new one, if any) and presents it. render_lock held. */
 +void Presenter::Render (GstD3D12Frame *frame) {
 +    if (closed || !swap) return;
++    FollowScreen();
++    if (!swap) return;
 +    if (window.TakeResize()) {
 +        int w = window.Width(), h = window.Height();
 +        if (w > 0 && h > 0 && (w != bb_w || h != bb_h)) Resize(w, h);
@@ -5996,6 +6299,20 @@ index 0000000..1ed2dc1
 +        else if (fsr1.Ready()) im_report("@@UPSCALE off %dx%d", src_w, src_h);
 +    }
 +
++    /* without RTX Video HDR: our own converter, at the size the picture has by then */
++    if (hdr_on && !(rtx_does & RtxUpscaler::HDR)) {
++        const int w = rtx_does ? uw : src_w, h = rtx_does ? uh : src_h;
++        if (!hdr.Fits(w, h)) {
++            WaitIdle();
++            if ((!hdr.Ready() && !hdr.Create(dev)) || !hdr.Resize(w, h)) {
++                want.hdr = false;                                  /* the next picture is SDR again */
++                im_report("@@HDR unavailable converter");
++                return;
++            }
++            dev->CreateShaderResourceView(hdr.Output(), NULL, SrvCpu(SRV_HDR));
++        }
++    }
++
 +    /* no back buffer (the swap chain could not be rebuilt, e.g. device removed): nothing to draw on.
 +     * Checked before the command list is reset, so the list is never left open. */
 +    UINT index = swap->GetCurrentBackBufferIndex();
@@ -6014,10 +6331,10 @@ index 0000000..1ed2dc1
 +        dev->CreateShaderResourceView(nr.Output(), NULL, SrvCpu(SRV_NEURAL));
 +    }
 +    D3D12_GPU_DESCRIPTOR_HANDLE picture = Srv(nr_valid ? SRV_NEURAL : SRV_SOURCE);
++    ID3D12Resource *from = nr_valid ? nr.Output() : src.Get();
 +
-+    if (upscaler == UP_RTX) {
++    if (rtx_does) {
 +        /* it works in Direct3D 11, between two command lists */
-+        ID3D12Resource *from = nr_valid ? nr.Output() : src.Get();
 +        im_barrier(list.Get(), from, IM_SHADER_READ, D3D12_RESOURCE_STATE_COPY_SOURCE);
 +        list->CopyResource(rtx.Input(), from);
 +        im_barrier(list.Get(), from, D3D12_RESOURCE_STATE_COPY_SOURCE, IM_SHADER_READ);
@@ -6025,7 +6342,13 @@ index 0000000..1ed2dc1
 +        rtx.Run(queue.Get());
 +        list->Reset(allocators[a].Get(), pso.Get());
 +        picture = Srv(SRV_RTX);
++        from = rtx.Output();
 +    }
++    if (hdr_on && !(rtx_does & RtxUpscaler::HDR)) {
++        hdr.Convert(list.Get(), from, screen);
++        picture = Srv(SRV_HDR);
++    }
++    if (hdr_on) ReportHdr(rtx_does & RtxUpscaler::HDR ? 2 : 1);
 +
 +    list->SetGraphicsRootSignature(root_signature.Get());
 +    list->SetDescriptorHeaps(1, srv_heap.GetAddressOf());
@@ -6138,7 +6461,7 @@ index 0000000..1ed2dc1
 +        std::lock_guard<std::mutex> guard(render_lock);
 +        if (on == want.rtx || closed) return;
 +        want.rtx = on;
-+        rtx_failed = false;
++        rtx_failed = 0;
 +    }
 +    window.Redraw();
 +}
@@ -6148,16 +6471,22 @@ index 0000000..1ed2dc1
 +    {
 +        std::lock_guard<std::mutex> guard(render_lock);
 +        if (on == want.frame_generation || closed) return;
-+        int w = bb_w > 0 ? bb_w : std::max(window.Width(), 1), h = bb_h > 0 ? bb_h : std::max(window.Height(), 1);
-+        WaitIdle();
-+        ReleaseSwapChain();
 +        want.frame_generation = on;
 +        fg.Restart();
-+        if (!CreateSwapChain(w, h)) {
-+            GST_ERROR("could not rebuild the swap chain");
-+            im_report("@@FG unavailable the video window could not be rebuilt");
-+        }
++        RebuildSwapChain();
 +        if (!on) im_report("@@FG off");
++    }
++    window.Redraw();
++}
++
++void Presenter::SetHdr (bool on) {
++    {
++        std::lock_guard<std::mutex> guard(render_lock);
++        if (on == want.hdr || closed) return;
++        want.hdr = on;
++        screen_check = 0;
++        hdr_reported = -1;
++        if (!on) im_report("@@HDR off");
 +    }
 +    window.Redraw();
 +}
@@ -6251,11 +6580,20 @@ index 0000000..1ed2dc1
 +    FILE *fp = SUCCEEDED(dump_buffer->Map(0, NULL, (void **) &m)) ? fopen(name, "wb") : nullptr;
 +    if (fp) {
 +        UINT w = dump_layout.Footprint.Width, h = dump_layout.Footprint.Height;
-+        fprintf(fp, "P6\n%u %u\n255\n", w, h);
-+        std::vector<unsigned char> row((size_t) w * 3);
++        /* HDR10: two bytes for each value, 0-1023 on the PQ curve */
++        const bool ten = dump_layout.Footprint.Format == DXGI_FORMAT_R10G10B10A2_UNORM || dump_layout.Footprint.Format == DXGI_FORMAT_R10G10B10A2_TYPELESS;
++        fprintf(fp, "P6\n%u %u\n%d\n", w, h, ten ? 1023 : 255);
++        std::vector<unsigned char> row((size_t) w * (ten ? 6 : 3));
 +        for (UINT y = 0; y < h; y++) {
 +            const unsigned char *in = m + (size_t) y * dump_layout.Footprint.RowPitch;
-+            for (UINT x = 0; x < w; x++) memcpy(&row[(size_t) x * 3], in + (size_t) x * 4, 3);
++            for (UINT x = 0; x < w; x++) {
++                if (!ten) memcpy(&row[(size_t) x * 3], in + (size_t) x * 4, 3);
++                else for (int c = 0; c < 3; c++) {
++                    unsigned v = ((const uint32_t *) in)[x] >> (10 * c) & 1023;
++                    row[(size_t) x * 6 + (size_t) c * 2] = (unsigned char) (v >> 8);
++                    row[(size_t) x * 6 + (size_t) c * 2 + 1] = (unsigned char) v;
++                }
++            }
 +            fwrite(row.data(), 1, row.size(), fp);
 +        }
 +        fclose(fp);
@@ -6264,15 +6602,15 @@ index 0000000..1ed2dc1
 +}
 diff --git b/renderers/im_present.h b/renderers/im_present.h
 new file mode 100644
-index 0000000..12ec4da
+index 0000000..4e34e30
 --- /dev/null
 +++ b/renderers/im_present.h
-@@ -0,0 +1,146 @@
+@@ -0,0 +1,163 @@
 +/*
 + * Infinite Mirror - Direct3D 12 video presenter: draws every decoded frame into the video window.
 + *
 + * Why it exists: GStreamer's d3d12videosink owns its swap chain, so nothing can be inserted between the decoded
-+ * frame and the screen. This one makes room for DLSS 5, upscaling and frame generation, in this order.
++ * frame and the screen. This one makes room for DLSS 5, upscaling, SDR to HDR and frame generation, in this order.
 + *
 + * This program is free software; you can redistribute it and/or modify it under the terms of the
 + * GNU General Public License as published by the Free Software Foundation; either version 3 of the
@@ -6296,6 +6634,7 @@ index 0000000..12ec4da
 +#include "im_dlssnr.h"
 +#include "im_framegen.h"
 +#include "im_fsr1.h"
++#include "im_hdr.h"
 +#include "im_rtxvsr.h"
 +#include "im_window.h"
 +
@@ -6304,6 +6643,7 @@ index 0000000..12ec4da
 +    struct Options {
 +        bool frame_generation = false, upscaling = false, neural_rendering = false, fullscreen = false;
 +        bool rtx = true;                       /* upscaling: RTX Video Super Resolution where it works, else FSR 1 */
++        bool hdr = false;                      /* SDR to HDR, while the screen has HDR switched on */
 +        bool show_at_once = false;             /* lowest latency: tearing allowed, no wait for the screen */
 +        float neural_intensity = 1.0f;
 +    };
@@ -6318,10 +6658,11 @@ index 0000000..12ec4da
 +    void Frame (GstD3D12Frame *frame);
 +    void SetView (bool keep, float sx, float sy, bool redraw);
 +    void SetFullscreen (bool on) { window.SetFullscreen(on); }
-+    /* switched while the video plays (F3, F4, F6 in Infinite Mirror) */
++    /* switched while the video plays (F3, F4, F6, F7 in Infinite Mirror) */
 +    void SetUpscaling (bool on);
 +    void SetRtx (bool on);
 +    void SetFrameGeneration (bool on);
++    void SetHdr (bool on);
 +    void SetNeuralRendering (bool on);
 +    void SetNeuralIntensity (float v);
 +    bool Closed () const { return closed; }
@@ -6330,7 +6671,7 @@ index 0000000..12ec4da
 +private:
 +    static const UINT kBuffers = 3;
 +    static const int kAllocators = 3;
-+    enum { SRV_SOURCE, SRV_UPSCALED, SRV_NEURAL, SRV_RTX, SRV_COUNT };
++    enum { SRV_SOURCE, SRV_UPSCALED, SRV_NEURAL, SRV_RTX, SRV_HDR, SRV_COUNT };
 +    enum Upscaler { UP_NONE, UP_FSR1, UP_RTX };
 +
 +    GstElement *sink;
@@ -6373,8 +6714,16 @@ index 0000000..12ec4da
 +    ComPtr<ID3D12Resource> upscaled;           /* as big as the picture is shown */
 +    int up_w = 0, up_h = 0;
 +    RtxUpscaler rtx;
-+    bool rtx_failed = false;                   /* not on this card or driver: not tried again */
++    int rtx_does = 0;                          /* RtxUpscaler::ENLARGE, HDR */
++    int rtx_failed = 0;                        /* the same: not on this card or driver, not tried again */
 +    int up_reported = -1;                      /* last Upscaler told to the GUI */
++    HdrConverter hdr;
++    HdrScreen screen;
++    ComPtr<IDXGIFactory1> screen_factory;      /* tells when the screens change */
++    HMONITOR screen_monitor = nullptr;
++    int screen_check = 0;
++    bool hdr_on = false;                       /* the back buffers are HDR10, everything after RTX or hdr is too */
++    int hdr_reported = -1;
 +    FrameGeneration fg;
 +    NeuralRenderer nr;
 +    unsigned nr_generation = 0;
@@ -6397,9 +6746,15 @@ index 0000000..12ec4da
 +    void ReleaseSwapChain ();
 +    bool GetBuffers ();
 +    void Resize (int w, int h);
++    void RebuildSwapChain ();
++    void SetColours ();
++    void FollowScreen ();
++    DXGI_FORMAT BackFormat () const { return hdr_on ? DXGI_FORMAT_R10G10B10A2_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM; }
++    bool CreateDrawing ();
 +    bool EnsureSource (int w, int h, DXGI_FORMAT format);
 +    bool EnsureUpscaled (int w, int h);
 +    Upscaler ChooseUpscaler (int w, int h);
++    void ReportHdr (int how);
 +    void StartNeuralRendering ();
 +    void WaitIdle ();
 +    void Render (GstD3D12Frame *frame);
@@ -6448,12 +6803,12 @@ index 0000000..f3afe92
 +#endif
 diff --git b/renderers/im_rtxvsr.cpp b/renderers/im_rtxvsr.cpp
 new file mode 100644
-index 0000000..d478133
+index 0000000..964b3ca
 --- /dev/null
 +++ b/renderers/im_rtxvsr.cpp
-@@ -0,0 +1,170 @@
+@@ -0,0 +1,183 @@
 +/*
-+ * Infinite Mirror - RTX Video Super Resolution (see im_rtxvsr.h).
++ * Infinite Mirror - RTX Video Super Resolution and HDR (see im_rtxvsr.h).
 + *
 + * This program is free software; you can redistribute it and/or modify it under the terms of the
 + * GNU General Public License as published by the Free Software Foundation; either version 3 of the
@@ -6479,17 +6834,18 @@ index 0000000..d478133
 +    output11.Reset();
 +    input12.Reset();
 +    output12.Reset();
-+    in_w = in_h = W = H = 0;
++    in_w = in_h = W = H = doing = 0;
 +}
 +
-+bool RtxUpscaler::Share (ID3D12Device *dev, int w, int h, ComPtr<ID3D12Resource> &r12, ComPtr<ID3D11Texture2D> &r11) {
++bool RtxUpscaler::Share (ID3D12Device *dev, int w, int h, DXGI_FORMAT format, ComPtr<ID3D12Resource> &r12,
++                         ComPtr<ID3D11Texture2D> &r11) {
 +    D3D12_HEAP_PROPERTIES heap = { D3D12_HEAP_TYPE_DEFAULT };
 +    D3D12_RESOURCE_DESC d = {};
 +    d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
 +    d.Width = (UINT64) w;
 +    d.Height = (UINT) h;
 +    d.DepthOrArraySize = d.MipLevels = 1;
-+    d.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
++    d.Format = format;
 +    d.SampleDesc.Count = 1;
 +    d.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
 +    HANDLE handle = nullptr;
@@ -6501,11 +6857,13 @@ index 0000000..d478133
 +    return SUCCEEDED(hr);
 +}
 +
-+/* NVIDIA's extension of the video processor, as used by Chromium and mpv */
-+bool RtxUpscaler::SetSuperResolution (bool on) {
-+    static const GUID nvidia = { 0xd43ce1b3, 0x1f4b, 0x48ac, { 0xba, 0xee, 0xc3, 0xc2, 0x53, 0x75, 0xe6, 0xf7 } };
-+    struct { UINT version, method, enable; } data = { 1, 2, on };
-+    return SUCCEEDED(video_context->VideoProcessorSetStreamExtension(processor.Get(), 0, &nvidia, sizeof(data), &data));
++/* NVIDIA's extensions of the video processor, as used by Chromium and mpv */
++bool RtxUpscaler::Set (int effect, bool on) {
++    static const GUID super_resolution = { 0xd43ce1b3, 0x1f4b, 0x48ac, { 0xba, 0xee, 0xc3, 0xc2, 0x53, 0x75, 0xe6, 0xf7 } },
++                      true_hdr = { 0xfdd62bb4, 0x620b, 0x4fd7, { 0x9a, 0xb3, 0x1e, 0x59, 0xd0, 0xd5, 0x44, 0xb3 } };
++    struct { UINT version, method, enable; } data = { effect == HDR ? 4u : 1u, effect == HDR ? 3u : 2u, on };
++    return SUCCEEDED(video_context->VideoProcessorSetStreamExtension(processor.Get(), 0, effect == HDR ? &true_hdr : &super_resolution,
++                                                                     sizeof(data), &data));
 +}
 +
 +bool RtxUpscaler::Blit () {
@@ -6515,8 +6873,9 @@ index 0000000..d478133
 +    return SUCCEEDED(video_context->VideoProcessorBlt(processor.Get(), output_view.Get(), 0, 1, &stream));
 +}
 +
-+bool RtxUpscaler::Create (ID3D12Device *dev, int w, int h, int out_w, int out_h) {
++bool RtxUpscaler::Create (ID3D12Device *dev, int w, int h, int out_w, int out_h, int what) {
 +    Destroy();
++    refused = 0;
 +    if (!dev11) {
 +        ComPtr<IDXGIFactory4> factory;
 +        ComPtr<IDXGIAdapter1> adapter;
@@ -6549,7 +6908,9 @@ index 0000000..d478133
 +    iv.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
 +    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC ov = {};
 +    ov.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
-+    if (!Share(dev, w, h, input12, input11) || !Share(dev, out_w, out_h, output12, output11) ||
++    const DXGI_FORMAT sdr = DXGI_FORMAT_R8G8B8A8_UNORM;
++    if (!Share(dev, w, h, sdr, input12, input11) ||
++        !Share(dev, out_w, out_h, what & HDR ? DXGI_FORMAT_R10G10B10A2_UNORM : sdr, output12, output11) ||
 +        FAILED(video->CreateVideoProcessorEnumerator(&cd, &enumerator)) ||
 +        FAILED(video->CreateVideoProcessor(enumerator.Get(), 0, &processor)) ||
 +        FAILED(video->CreateVideoProcessorInputView(input11.Get(), enumerator.Get(), &iv, &input_view)) ||
@@ -6559,23 +6920,30 @@ index 0000000..d478133
 +    }
 +    video_context->VideoProcessorSetStreamAutoProcessingMode(processor.Get(), 0, FALSE);
 +    video_context->VideoProcessorSetStreamColorSpace1(processor.Get(), 0, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
-+    video_context->VideoProcessorSetOutputColorSpace1(processor.Get(), DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
++    video_context->VideoProcessorSetOutputColorSpace1(processor.Get(), what & HDR ? DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
++                                                                                  : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
 +    in_w = w;
 +    in_h = h;
 +    W = out_w;
 +    H = out_h;
-+    if (proven ? !SetSuperResolution(true) : !Works()) {
-+        Destroy();
-+        return false;
++    for (int effect : { HDR, ENLARGE }) {
++        if (!(what & effect)) continue;
++        if (proven & effect ? !Set(effect, true) : !Works(effect)) {
++            Destroy();
++            refused = effect;
++            return false;
++        }
++        proven |= effect;
 +    }
-+    return ready = proven = true;
++    doing = what;
++    return ready = true;
 +}
 +
-+std::atomic<bool> RtxUpscaler::proven{false};
++std::atomic<int> RtxUpscaler::proven{0};
 +
-+/* The driver accepts the request even when it will not do it (older card, switched off in NVIDIA's settings): enlarge
++/* The driver accepts the request even when it will not do it (older card, switched off in NVIDIA's settings): convert
 + * a drawn picture without and with it, and see whether anything changes. */
-+bool RtxUpscaler::Works () {
++bool RtxUpscaler::Works (int effect) {
 +    std::vector<unsigned> picture((size_t) in_w * (size_t) in_h);
 +    for (int y = 0; y < in_h; y++)
 +        for (int x = 0; x < in_w; x++) {
@@ -6594,7 +6962,7 @@ index 0000000..d478133
 +    std::vector<unsigned char> plain;
 +    long long change = 0;
 +    for (int on = 0; on < 2; on++) {
-+        if (!SetSuperResolution(on)) return false;
++        if (!Set(effect, on)) return false;
 +        for (int i = 0; i < 2; i++)
 +            if (!Blit()) return false;
 +        D3D11_BOX box = { (UINT) W / 2 - 64, (UINT) H / 2 - 64, 0, (UINT) W / 2 + 64, (UINT) H / 2 + 64, 1 };
@@ -6624,12 +6992,13 @@ index 0000000..d478133
 +}
 diff --git b/renderers/im_rtxvsr.h b/renderers/im_rtxvsr.h
 new file mode 100644
-index 0000000..d829eb1
+index 0000000..0d8a2e2
 --- /dev/null
 +++ b/renderers/im_rtxvsr.h
-@@ -0,0 +1,62 @@
+@@ -0,0 +1,67 @@
 +/*
-+ * Infinite Mirror - RTX Video Super Resolution: the AI upscaling built into NVIDIA's driver (RTX 20 and later).
++ * Infinite Mirror - RTX Video Super Resolution and RTX Video HDR: the AI upscaling and the SDR to HDR conversion built
++ * into NVIDIA's driver (RTX 20 and later).
 + *
 + * It enlarges a compressed video and cleans its artifacts at the same time. Browsers and players reach it as we do,
 + * through the Direct3D 11 video processor; the pictures are shared with Direct3D 12. Measured on an RTX 3080 Ti,
@@ -6653,22 +7022,26 @@ index 0000000..d829eb1
 +class RtxUpscaler {
 +public:
 +    ~RtxUpscaler () { Destroy(); }
-+    /* for one pair of sizes; false = this card, driver or its settings do not upscale (tried on a drawn picture) */
-+    bool Create (ID3D12Device *dev, int w, int h, int out_w, int out_h);
++    enum { ENLARGE = 1, HDR = 2 };             /* what it is asked to do */
++    /* for one pair of sizes; false = this card, driver or its settings do not do one of them (tried on a drawn picture) */
++    bool Create (ID3D12Device *dev, int w, int h, int out_w, int out_h, int what);
 +    void Destroy ();
-+    bool Fits (int w, int h, int out_w, int out_h) const { return w == in_w && h == in_h && out_w == W && out_h == H; }
++    bool Fits (int w, int h, int out_w, int out_h, int what) const {
++        return w == in_w && h == in_h && out_w == W && out_h == H && what == doing;
++    }
 +    bool Ready () const { return ready; }
++    int Refused () const { return refused; }   /* after Create() has failed: which of them; 0 = for another reason */
 +
-+    /* RGBA8. Both are in COMMON between command lists, and change state by themselves when used in one */
++    /* RGBA8; with HDR the output is RGB10A2, BT.2020 with the PQ curve. Both are in COMMON between command lists, and change state by themselves when used in one */
 +    ID3D12Resource *Input () const { return input12.Get(); }
 +    ID3D12Resource *Output () const { return output12.Get(); }
 +    /* after the list that fills Input() has been submitted to queue, before the one that reads Output() */
 +    bool Run (ID3D12CommandQueue *queue);
 +
 +private:
-+    int in_w = 0, in_h = 0, W = 0, H = 0;
++    int in_w = 0, in_h = 0, W = 0, H = 0, doing = 0, refused = 0;
 +    bool ready = false;
-+    static std::atomic<bool> proven;           /* once is enough for the whole program */
++    static std::atomic<int> proven;            /* once is enough for the whole program */
 +    ComPtr<ID3D11Device5> dev11;
 +    ComPtr<ID3D11DeviceContext4> context;
 +    ComPtr<ID3D11VideoDevice> video;
@@ -6683,19 +7056,19 @@ index 0000000..d829eb1
 +    ComPtr<ID3D11Fence> fence11;
 +    UINT64 fence_value = 0;
 +
-+    bool Share (ID3D12Device *dev, int w, int h, ComPtr<ID3D12Resource> &r12, ComPtr<ID3D11Texture2D> &r11);
-+    bool SetSuperResolution (bool on);
++    bool Share (ID3D12Device *dev, int w, int h, DXGI_FORMAT format, ComPtr<ID3D12Resource> &r12, ComPtr<ID3D11Texture2D> &r11);
++    bool Set (int effect, bool on);
 +    bool Blit ();
-+    bool Works ();
++    bool Works (int effect);
 +};
 +
 +#endif
 diff --git b/renderers/im_sink.cpp b/renderers/im_sink.cpp
 new file mode 100644
-index 0000000..9a75281
+index 0000000..031eb5b
 --- /dev/null
 +++ b/renderers/im_sink.cpp
-@@ -0,0 +1,289 @@
+@@ -0,0 +1,298 @@
 +/*
 + * Infinite Mirror - GStreamer element "imd3d12sink": Direct3D 12 frames from the pipeline to the presenter.
 + *
@@ -6723,7 +7096,7 @@ index 0000000..9a75281
 +    Presenter *presenter;
 +    std::thread *warm_up;
 +    GMutex lock;
-+    gboolean fullscreen, keep_aspect, redraw, frame_generation, upscaling, rtx, neural_rendering;
++    gboolean fullscreen, keep_aspect, redraw, frame_generation, upscaling, rtx, hdr, neural_rendering;
 +    gfloat scale_x, scale_y, neural_intensity;
 +} ImSink;
 +
@@ -6732,7 +7105,7 @@ index 0000000..9a75281
 +} ImSinkClass;
 +
 +enum { PROP_0, PROP_FULLSCREEN, PROP_FORCE_ASPECT_RATIO, PROP_SCALE_X, PROP_SCALE_Y, PROP_REDRAW, PROP_FRAME_GENERATION,
-+       PROP_UPSCALING, PROP_RTX, PROP_NEURAL_RENDERING, PROP_NEURAL_INTENSITY };
++       PROP_UPSCALING, PROP_RTX, PROP_HDR, PROP_NEURAL_RENDERING, PROP_NEURAL_INTENSITY };
 +
 +G_DEFINE_TYPE (ImSink, im_sink, GST_TYPE_VIDEO_SINK)
 +#define IM_SINK(o) ((ImSink *) (o))
@@ -6766,6 +7139,10 @@ index 0000000..9a75281
 +        self->rtx = g_value_get_boolean(value);
 +        if (self->presenter) self->presenter->SetRtx(self->rtx);
 +        break;
++    case PROP_HDR:
++        self->hdr = g_value_get_boolean(value);
++        if (self->presenter) self->presenter->SetHdr(self->hdr);
++        break;
 +    case PROP_NEURAL_RENDERING:
 +        self->neural_rendering = g_value_get_boolean(value);
 +        if (self->presenter) self->presenter->SetNeuralRendering(self->neural_rendering);
@@ -6796,6 +7173,7 @@ index 0000000..9a75281
 +    case PROP_FRAME_GENERATION: g_value_set_boolean(value, self->frame_generation); break;
 +    case PROP_UPSCALING: g_value_set_boolean(value, self->upscaling); break;
 +    case PROP_RTX: g_value_set_boolean(value, self->rtx); break;
++    case PROP_HDR: g_value_set_boolean(value, self->hdr); break;
 +    case PROP_NEURAL_RENDERING: g_value_set_boolean(value, self->neural_rendering); break;
 +    case PROP_NEURAL_INTENSITY: g_value_set_float(value, self->neural_intensity); break;
 +    default: G_OBJECT_WARN_INVALID_PROPERTY_ID(object, id, pspec);
@@ -6827,6 +7205,7 @@ index 0000000..9a75281
 +    o.frame_generation = self->frame_generation;
 +    o.upscaling = self->upscaling;
 +    o.rtx = self->rtx;
++    o.hdr = self->hdr;
 +    o.neural_rendering = self->neural_rendering;
 +    o.neural_intensity = self->neural_intensity;
 +    o.fullscreen = self->fullscreen;
@@ -6939,6 +7318,9 @@ index 0000000..9a75281
 +    g_object_class_install_property(object_class, PROP_RTX,
 +        g_param_spec_boolean("rtx-upscaling", "RTX upscaling",
 +                             "Upscale with NVIDIA RTX Video Super Resolution where it works, otherwise with FSR 1", TRUE, rw));
++    g_object_class_install_property(object_class, PROP_HDR,
++        g_param_spec_boolean("sdr-to-hdr", "SDR to HDR",
++                             "Convert the picture to HDR10 while the screen has HDR switched on", FALSE, rw));
 +    g_object_class_install_property(object_class, PROP_NEURAL_RENDERING,
 +        g_param_spec_boolean("neural-rendering", "Neural rendering",
 +                             "NVIDIA DLSS 5 Neural Rendering with the runtime named by IM_DLSSNR_RUNTIME", FALSE, rw));
@@ -6967,7 +7349,7 @@ index 0000000..9a75281
 +    self->redraw = TRUE;
 +    self->frame_generation = FALSE;
 +    self->upscaling = FALSE;
-+    self->neural_rendering = FALSE;
++    self->neural_rendering = self->hdr = FALSE;
 +    self->rtx = TRUE;
 +    self->scale_x = self->scale_y = self->neural_intensity = 1.0f;
 +    gst_video_info_init(&self->info);

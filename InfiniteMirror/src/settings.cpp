@@ -14,6 +14,7 @@ template <class Num, class Flag, class Text> static void ForEach(Num num, Flag f
     flag(L"upscale", g.upscale);
     flag(L"rtx", g.rtx);
     flag(L"framegen", g.framegen);
+    flag(L"toHdr", g.toHdr);
     flag(L"neural", g.neural);
     num(L"neuralIntensity", g.neuralIntensity, 0, 200);
     text(L"neuralTrusted", g.neuralTrusted);

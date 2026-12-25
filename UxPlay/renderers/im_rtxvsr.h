@@ -1,5 +1,6 @@
 /*
- * Infinite Mirror - RTX Video Super Resolution: the AI upscaling built into NVIDIA's driver (RTX 20 and later).
+ * Infinite Mirror - RTX Video Super Resolution and RTX Video HDR: the AI upscaling and the SDR to HDR conversion built
+ * into NVIDIA's driver (RTX 20 and later).
  *
  * It enlarges a compressed video and cleans its artifacts at the same time. Browsers and players reach it as we do,
  * through the Direct3D 11 video processor; the pictures are shared with Direct3D 12. Measured on an RTX 3080 Ti,
@@ -23,22 +24,26 @@
 class RtxUpscaler {
 public:
     ~RtxUpscaler () { Destroy(); }
-    /* for one pair of sizes; false = this card, driver or its settings do not upscale (tried on a drawn picture) */
-    bool Create (ID3D12Device *dev, int w, int h, int out_w, int out_h);
+    enum { ENLARGE = 1, HDR = 2 };             /* what it is asked to do */
+    /* for one pair of sizes; false = this card, driver or its settings do not do one of them (tried on a drawn picture) */
+    bool Create (ID3D12Device *dev, int w, int h, int out_w, int out_h, int what);
     void Destroy ();
-    bool Fits (int w, int h, int out_w, int out_h) const { return w == in_w && h == in_h && out_w == W && out_h == H; }
+    bool Fits (int w, int h, int out_w, int out_h, int what) const {
+        return w == in_w && h == in_h && out_w == W && out_h == H && what == doing;
+    }
     bool Ready () const { return ready; }
+    int Refused () const { return refused; }   /* after Create() has failed: which of them; 0 = for another reason */
 
-    /* RGBA8. Both are in COMMON between command lists, and change state by themselves when used in one */
+    /* RGBA8; with HDR the output is RGB10A2, BT.2020 with the PQ curve. Both are in COMMON between command lists, and change state by themselves when used in one */
     ID3D12Resource *Input () const { return input12.Get(); }
     ID3D12Resource *Output () const { return output12.Get(); }
     /* after the list that fills Input() has been submitted to queue, before the one that reads Output() */
     bool Run (ID3D12CommandQueue *queue);
 
 private:
-    int in_w = 0, in_h = 0, W = 0, H = 0;
+    int in_w = 0, in_h = 0, W = 0, H = 0, doing = 0, refused = 0;
     bool ready = false;
-    static std::atomic<bool> proven;           /* once is enough for the whole program */
+    static std::atomic<int> proven;            /* once is enough for the whole program */
     ComPtr<ID3D11Device5> dev11;
     ComPtr<ID3D11DeviceContext4> context;
     ComPtr<ID3D11VideoDevice> video;
@@ -53,10 +58,10 @@ private:
     ComPtr<ID3D11Fence> fence11;
     UINT64 fence_value = 0;
 
-    bool Share (ID3D12Device *dev, int w, int h, ComPtr<ID3D12Resource> &r12, ComPtr<ID3D11Texture2D> &r11);
-    bool SetSuperResolution (bool on);
+    bool Share (ID3D12Device *dev, int w, int h, DXGI_FORMAT format, ComPtr<ID3D12Resource> &r12, ComPtr<ID3D11Texture2D> &r11);
+    bool Set (int effect, bool on);
     bool Blit ();
-    bool Works ();
+    bool Works (int effect);
 };
 
 #endif

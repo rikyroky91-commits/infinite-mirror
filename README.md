@@ -37,11 +37,12 @@ Con un clic il PC crea la propria rete Wi-Fi (Hotspot mobile di Windows, a 5 GHz
 - Fino a **3840×2160** in H.265.
 - Percorso **HDR10 a 10 bit** dalla decodifica allo schermo, pronto se l'iPhone invia HDR. L'app ti dice in tempo reale se l'HDR sta arrivando davvero.
 
-### ✨ Upscaling, frame generation e DLSS 5
+### ✨ Upscaling, HDR, frame generation e DLSS 5
 Infinite Mirror mostra il video in una **finestra DirectX 12 propria**, uguale per tutte le sorgenti. Gli effetti si accendono anche mentre guardi:
 
 - **F3, upscaling**: quando la finestra è più grande del video. Con una NVIDIA RTX usa **RTX Video Super Resolution**, l'IA del driver, che pulisce anche i difetti di compressione; altrimenti **AMD FSR 1**, che va su qualsiasi scheda.
 - **F4, frame generation (x2)**: un fotogramma in più tra ogni coppia, calcolato con il **motore di ricerca del movimento della scheda video** (flusso ottico, Direct3D 12). Dove manca si usa AMD FSR 3. Si attiva da sola quando lo schermo va almeno a 1,7 volte gli FPS del video: 30 → 60 su uno schermo a 60 Hz, 60 → 120 su uno a 120 Hz.
+- **F7, da SDR a HDR**: per chi ha uno schermo HDR con l'HDR acceso in Windows. Con una NVIDIA RTX usa **RTX Video HDR**, l'IA del driver; altrimenti un convertitore di Infinite Mirror, che lascia l'immagine alla luminosità normale e fa splendere solo ciò che brilla (lampade, cielo, riflessi). Se l'HDR di Windows è spento il video resta com'è, e la conversione parte da sola quando lo accendi.
 - **F6, DLSS 5 Neural Rendering** (sperimentale): ognuno porta il proprio `nvngx_dlssnr.dll`, perché Infinite Mirror non include file NVIDIA. Il pulsante **DLSS 5…** mostra versione e firma, chiede conferma se il file non è firmato da NVIDIA e lo **prova** in un processo separato, dicendo quanti millisecondi impiega. Se è troppo lento per gli FPS del video lavora a una risoluzione più bassa.
 
 Misure su RTX 3080 Ti, con scene di prova sintetiche (PSNR rispetto all'immagine vera, più alto è meglio):
@@ -83,7 +84,7 @@ Un video 1080p60 a 190 Mbit/s con RTX a 4K e frame generation insieme va a 59 �
 ### 🖥️ Comodità
 - **F11** / doppio clic / Alt+Invio: schermo intero. **Esc**: esci.
 - **F2**: adattamento *Adatta* (bande nere), *Riempi* (taglia i bordi) o *Stira*.
-- **F3** / **F4** / **F6**: upscaling, frame generation, DLSS 5 sì o no, mentre guardi. **F5**: mouse e tastiera al telefono o al PC.
+- **F3** / **F4** / **F6** / **F7**: upscaling, frame generation, DLSS 5, HDR sì o no, mentre guardi. **F5**: mouse e tastiera al telefono o al PC.
 - Lo schermo del PC non si spegne mentre guardi.
 - Risoluzione, FPS, codec e latenza (Ultra, Sincronizzata, Fluida con buffer regolabile) configurabili, con impostazioni salvate.
 - PIN opzionale, regola del firewall con un clic, una sola istanza alla volta.
@@ -104,10 +105,10 @@ I valori dipendono da iPhone, rete e PC: l'app li mostra per la tua configurazio
 ## Onestà prima di tutto
 
 - **Il bitrate lo sceglie l'iPhone.** Nessun ricevitore AirPlay può imporlo: Infinite Mirror ti mostra quello reale.
-- **L'HDR dipende dall'iPhone.** Nella duplicazione dello schermo l'iPhone di solito invia SDR verso ricevitori che non sono Apple TV: il percorso a 10 bit è pronto, e la riga *HDR* ti dice cosa arriva.
+- **L'HDR dipende dall'iPhone.** Nella duplicazione dello schermo l'iPhone di solito invia SDR verso ricevitori che non sono Apple TV: il percorso a 10 bit è pronto (casella *HDR originale dell'iPhone*), e la riga *HDR* ti dice cosa arriva. Per avere comunque l'HDR c'è la conversione con F7, che vale per tutte le sorgenti.
 - **Il collegamento peer-to-peer di Apple (AWDL) esiste solo sui dispositivi Apple.** La modalità diretta usa l'hotspot di Windows, che è l'equivalente più vicino.
 - **Switch: massimo 1080p, solo H.264 e SDR.** Lo decide il modulo sulla console, che non accetta dal PC né un altro codec né un altro bitrate: per questo la qualità si cambia nel suo file.
-- **Switch via USB: solo in portatile**, perché nel dock la porta è occupata; per il 1080p serve ReverseNX-RT. Il collegamento via cavo è provato con una console simulata, **non ancora con una vera**.
+- **Switch via USB: solo in portatile**, perché nel dock la porta è occupata; per il 1080p serve ReverseNX-RT. Il collegamento via cavo è provato su una console vera a 720p; il 1080p via cavo per ora solo con una console simulata.
 - **Nessun upscaling recupera un video troppo compresso.** Prima viene la qualità alla sorgente (QP basso, 1080p, rete buona), poi RTX o FSR. DLSS 5 su un video compresso può anche peggiorare.
 - **La frame generation aggiunge ritardo**: circa un fotogramma reale (≈33 ms a 30 FPS). Rende il movimento più fluido, ma non più reattivo. I fotogrammi generati possono mostrare piccoli difetti nei movimenti rapidi.
 - **DLSS 5 è fatto per i giochi, non per i video**, e ufficialmente solo per le RTX 50. Su altre schede servono file modificati da altri: eseguono codice sul tuo PC e Infinite Mirror non può controllarli. Il motore è stato verificato con un file di prova, non con quelli che circolano in rete.
@@ -152,7 +153,7 @@ UxPlay/                     nucleo: UxPlay 1.74 (AirPlay) con le modifiche di In
   renderers/nx_source.c       Nintendo Switch (nx_usb.c: cavo USB)
   renderers/android_source.c  Android (adb_client.c, scrcpy_proto.c)
   renderers/im_sink.cpp       finestra video: im_window (finestra e input), im_present (disegno),
-                              im_rtxvsr / im_fsr1 (upscaling), im_motion / im_framegen (frame generation),
+                              im_rtxvsr / im_fsr1 (upscaling), im_hdr (da SDR a HDR), im_motion / im_framegen (frame generation),
                               im_dlssnr (DLSS 5)
   renderers/ble_hid.cpp       tastiera e mouse Bluetooth per l'iPhone
   dlss_bridge/                piccola DLL che chiama il file DLSS 5 dell'utente
@@ -193,7 +194,7 @@ GPL-3.0, vedi [LICENSE](LICENSE).
 - a Nintendo Switch source (Atmosphère + Switch Frame Tap / NXBeam) over a USB cable or the network, with auto-discovery;
 - an Android source over USB or Wi-Fi (scrcpy's unmodified server), including a wireless desktop on a separate display (Samsung DeX on Android 17);
 - the PC's mouse and keyboard on Android, and on the iPhone as a Bluetooth keyboard and mouse (experimental);
-- its own Direct3D 12 video window with RTX Video Super Resolution or FSR 1 upscaling, and x2 frame generation driven by the GPU's hardware motion search;
+- its own Direct3D 12 video window with RTX Video Super Resolution or FSR 1 upscaling, SDR to HDR conversion (RTX Video HDR or its own converter), and x2 frame generation driven by the GPU's hardware motion search;
 - an experimental DLSS 5 Neural Rendering engine for a runtime file supplied by the user.
 
 The UI and documentation are in Italian.

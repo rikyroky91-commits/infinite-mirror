@@ -31,7 +31,7 @@ public:
     ComPtr<IDXGISwapChain4> CreateSwapChain (IDXGIFactory2 *factory, ID3D12CommandQueue *queue, HWND hwnd,
                                              DXGI_SWAP_CHAIN_DESC1 desc, std::string &why);
     /* the generator, for back buffers of w x h (again after every resize) */
-    bool CreateGenerator (ID3D12Device *dev, IDXGISwapChain4 *swap, int w, int h);
+    bool CreateGenerator (ID3D12Device *dev, IDXGISwapChain4 *swap, int w, int h, bool hdr);
     void DestroyGenerator (IDXGISwapChain4 *swap);
     /* after DestroyGenerator and once the back buffers are released */
     void DestroySwapChain ();
@@ -50,6 +50,7 @@ public:
 
 private:
     ffxContext swap_ctx = nullptr, fg_ctx = nullptr;
+    bool hdr = false;                  /* the pictures are RGB10A2 with the PQ curve, not RGBA8 */
     bool flow = false;                 /* frames made by MotionEstimator; otherwise by FSR 3 */
     MotionEstimator motion;
     ComPtr<ID3D12Resource> shown[2];   /* the last two pictures sent to the screen */

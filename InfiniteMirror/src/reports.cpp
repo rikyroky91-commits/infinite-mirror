@@ -3,15 +3,16 @@
 //                  @@STATUS <n>|<title>|<detail> (why there is no picture; empty title = it is back), @@KEY DoubleClick
 //   Switch         @@NXSEARCH <what>, @@NXFOUND <ip>|usb, @@NXINI <setting>, @@NXLOG <line>, @@NXEND
 //   Android        @@ANDROID searching | serial=.. sdk=.. dex=0|1
-//   video window   @@UPSCALE, @@FG, @@FGRATE, @@NR, @@INPUT captured|released
+//   video window   @@UPSCALE, @@HDR on rtx|own <white> <peak>|off|unavailable screen|converter, @@FG, @@FGRATE, @@NR, @@INPUT captured|released
 //   iPhone input   @@HID waiting|connected|off|unavailable <why>
 #include "app.h"
 #include <cstdio>
 #include <algorithm>
 
 Live live;
-std::wstring gUpState, gFgState, gNrState;
+std::wstring gUpState, gFgState, gHdrState, gNrState;
 static std::string lastSource;                 // what the last @@SOURCE said: a device that comes back with the same picture gets no new one
+static std::wstring hdrFromSource, hdrConverter;   // whether the device sends HDR; what makes HDR of its SDR, "" = nothing
 static std::vector<double> recentNetMins;      // per-second best delay on the way here, last ~30 s
 
 // the state a new receiver starts with
@@ -19,10 +20,12 @@ void NewSession() {
     live = Live();
     recentNetMins.clear();
     lastSource.clear();
+    hdrConverter.clear();
     nx::NewSession();
     const wchar_t *no = L"non disponibile (decodifica/HDR)";
     gUpState = !OwnSink() ? no : g.upscale ? L"acceso" : L"spento";
     gFgState = !OwnSink() ? no : g.framegen ? L"accesa" : L"spenta";
+    gHdrState = !OwnSink() ? no : g.toHdr ? L"acceso" : L"spento";
     gNrState = !OwnSink() ? no : g.neural ? L"acceso" : L"spento";
     SetOsdStats(L"");
 }
@@ -142,6 +145,10 @@ static void OnStats(const std::string &line) {
 }
 
 // ------------------------------------------------------------------ the stream
+static void ShowHdr() {
+    SetText(CTL_ST_HDR, hdrConverter.empty() ? hdrFromSource : L"SÌ — da SDR a HDR, " + hdrConverter);
+}
+
 static void OnSource(const std::string &caps) {
     lastSource = caps;
     std::string w = CapsField(caps, "width"), h = CapsField(caps, "height");
@@ -153,10 +160,11 @@ static void OnSource(const std::string &caps) {
     std::string depth = CapsField(caps, "bit-depth-luma"), prof = CapsField(caps, "profile"), col = CapsField(caps, "colorimetry");
     std::string bits = !depth.empty() ? depth : (prof.find("10") != std::string::npos ? "10" : "8");
     SetText(CTL_ST_COLOR, Widen(bits + " bit" + (prof.empty() ? "" : "  (" + prof + ")")));
-    if (IsSwitch()) SetText(CTL_ST_HDR, L"No — la Switch invia SDR");
-    else if (IsAndroid()) SetText(CTL_ST_HDR, L"No — Android invia SDR");
-    else if (IsHdrColorimetry(col)) SetText(CTL_ST_HDR, L"SÌ — inviato dall'iPhone (" + Widen(col) + L")");
-    else SetText(CTL_ST_HDR, L"No — l'iPhone invia SDR" + (col.empty() ? std::wstring() : L" (" + Widen(col) + L")"));
+    if (IsSwitch()) hdrFromSource = L"No — la Switch invia SDR";
+    else if (IsAndroid()) hdrFromSource = L"No — Android invia SDR";
+    else if (IsHdrColorimetry(col)) hdrFromSource = L"SÌ — inviato dall'iPhone (" + Widen(col) + L")";
+    else hdrFromSource = L"No — l'iPhone invia SDR" + (col.empty() ? std::wstring() : L" (" + Widen(col) + L")");
+    ShowHdr();
     AppendLog(L"[stream] " + Widen(caps.substr(0, caps.find(", codec_data"))));
 }
 
@@ -269,6 +277,30 @@ static void OnFrameGen(const std::string &rest) {
     RefreshOsd();
 }
 
+static void OnHdr(const std::string &rest) {
+    if (const char *how = After(rest, "on ")) {
+        const bool rtx = !strncmp(how, "rtx", 3);
+        gHdrState = rtx ? L"attivo (RTX Video HDR)" : L"attivo (convertitore interno)";
+        hdrConverter = rtx ? L"RTX Video HDR" : L"convertitore interno";
+        AppendLog(rtx ? L"[HDR] attivo: il video va allo schermo in HDR con RTX Video HDR"
+                      : L"[HDR] attivo: il video va allo schermo in HDR con il convertitore di Infinite Mirror (RTX Video HDR qui non è disponibile)");
+    } else if (rest == "off") {
+        gHdrState = L"spento";
+        hdrConverter.clear();
+    } else if (rest == "unavailable converter") {
+        gHdrState = L"non disponibile su questa scheda";
+        hdrConverter.clear();
+        AppendLog(L"[HDR] conversione non riuscita su questa scheda video: il video resta in SDR");
+    } else {
+        gHdrState = L"in attesa: HDR spento in Windows";
+        hdrConverter.clear();
+        AppendLog(L"[HDR] lo schermo non è in HDR: accendilo in Windows (Win + Alt + B, oppure Impostazioni → Sistema → Schermo → Usa HDR). "
+                  L"La conversione parte da sola.");
+    }
+    if (live.videoH) ShowHdr();
+    RefreshOsd();
+}
+
 static void OnUpscale(const std::string &rest) {
     char what[16] = {0}, from[32] = {0}, to[32] = {0}, how[16] = {0};
     sscanf(rest.c_str(), "%15s %31s %31s %15s", what, from, to, how);
@@ -359,6 +391,7 @@ void HandleLine(const std::string &line) {
     else if ((r = After(line, "@@FGRATE "))) { int in = 0; sscanf(r, "%d %d", &in, &live.fgOut); }
     else if ((r = After(line, "@@FG "))) OnFrameGen(r);
     else if ((r = After(line, "@@UPSCALE "))) OnUpscale(r);
+    else if ((r = After(line, "@@HDR "))) OnHdr(r);
     else if ((r = After(line, "@@NR "))) OnNeural(r);
     else if ((r = After(line, "@@HID "))) OnHid(r);
     else if ((r = After(line, "@@INPUT "))) LogRaw(line);

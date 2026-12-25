@@ -25,8 +25,9 @@ public:
     void Destroy ();
     bool Ready () const { return ready; }
 
-    /* list must be a direct or compute one; picture must be readable by shaders; heaps and pipeline are changed */
-    void RecordInput (ID3D12GraphicsCommandList *list, ID3D12Resource *picture);
+    /* list must be a direct or compute one; picture must be readable by shaders; heaps and pipeline are changed.
+     * gain: makes up for the flatter curve of HDR pictures */
+    void RecordInput (ID3D12GraphicsCommandList *list, ID3D12Resource *picture, float gain);
     /* queue: where the list with RecordInput() went; what follows on it waits for the search */
     bool Estimate (ID3D12CommandQueue *queue);
     /* the next picture has nothing to do with the last one */

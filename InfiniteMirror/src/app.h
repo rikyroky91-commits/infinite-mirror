@@ -37,7 +37,8 @@ enum {
     CTL_SOURCE, CTL_NXIP, CTL_LBL_NAME, CTL_NX_HINT, CTL_LBL_GAP, CTL_BITRATE_NOTE, CTL_HELP,
     CTL_UPSCALE, CTL_FRAMEGEN, CTL_NEURAL, CTL_DLSS,
     CTL_INPUT, CTL_PHONE, CTL_PHONES, CTL_LBL_MODE, CTL_ANDROID_MODE,
-    CTL_NX_QUALITY, CTL_NX_LINK
+    CTL_NX_QUALITY, CTL_NX_LINK,
+    CTL_TO_HDR
 };
 enum {
     WM_APP_LINE = WM_APP + 1,      // lp = new std::string: one line from the receiver
@@ -64,6 +65,7 @@ struct Settings {
     bool upscale = false;         // RTX Video Super Resolution or AMD FSR 1, when the picture is shown bigger than it arrives
     bool rtx = true;              // settings.ini only: false = always FSR 1
     bool framegen = false;        // frame generation (x2)
+    bool toHdr = false;           // SDR to HDR: RTX Video HDR or our own converter, on a screen with HDR switched on
     bool neural = false;          // DLSS 5 Neural Rendering, with the user's own file
     int neuralIntensity = 100;    // settings.ini only: per cent, 0-200
     std::wstring neuralTrusted;   // SHA-256 of the unofficial file the user agreed to run
@@ -166,7 +168,7 @@ struct Live {                                  // state of the running receiver,
     std::string localIp;                       // PC address the iPhone connected to
 };
 extern Live live;
-extern std::wstring gUpState, gFgState, gNrState;      // shown in the on-screen statistics
+extern std::wstring gUpState, gFgState, gHdrState, gNrState;      // shown in the on-screen statistics
 void HandleLine(const std::string &line);
 void NewSession();                             // a receiver is being started
 

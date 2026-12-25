@@ -70,7 +70,7 @@ if ( WIN32 )
   pkg_check_modules( GSTD3D12 gstreamer-d3d12-1.0>=1.26 )
   if ( GSTD3D12_FOUND )
     target_sources( renderers PRIVATE im_sink.cpp im_present.cpp im_window.cpp im_d3d12.cpp im_fsr1.cpp im_framegen.cpp im_motion.cpp
-                    im_rtxvsr.cpp im_dlssnr.cpp im_nrtest.cpp )
+                    im_rtxvsr.cpp im_hdr.cpp im_dlssnr.cpp im_nrtest.cpp )
     # AMD FSR 1 (MIT): the shader sources are compiled at run time, so embed them as strings
     set( IM_FSR1_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../third_party/fsr1 )
     set_property( DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${IM_FSR1_DIR}/ffx_a.h ${IM_FSR1_DIR}/ffx_fsr1.h )

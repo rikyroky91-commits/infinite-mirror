@@ -2,7 +2,7 @@
  * Infinite Mirror - Direct3D 12 video presenter: draws every decoded frame into the video window.
  *
  * Why it exists: GStreamer's d3d12videosink owns its swap chain, so nothing can be inserted between the decoded
- * frame and the screen. This one makes room for DLSS 5, upscaling and frame generation, in this order.
+ * frame and the screen. This one makes room for DLSS 5, upscaling, SDR to HDR and frame generation, in this order.
  *
  * This program is free software; you can redistribute it and/or modify it under the terms of the
  * GNU General Public License as published by the Free Software Foundation; either version 3 of the
@@ -26,6 +26,7 @@
 #include "im_dlssnr.h"
 #include "im_framegen.h"
 #include "im_fsr1.h"
+#include "im_hdr.h"
 #include "im_rtxvsr.h"
 #include "im_window.h"
 
@@ -34,6 +35,7 @@ public:
     struct Options {
         bool frame_generation = false, upscaling = false, neural_rendering = false, fullscreen = false;
         bool rtx = true;                       /* upscaling: RTX Video Super Resolution where it works, else FSR 1 */
+        bool hdr = false;                      /* SDR to HDR, while the screen has HDR switched on */
         bool show_at_once = false;             /* lowest latency: tearing allowed, no wait for the screen */
         float neural_intensity = 1.0f;
     };
@@ -48,10 +50,11 @@ public:
     void Frame (GstD3D12Frame *frame);
     void SetView (bool keep, float sx, float sy, bool redraw);
     void SetFullscreen (bool on) { window.SetFullscreen(on); }
-    /* switched while the video plays (F3, F4, F6 in Infinite Mirror) */
+    /* switched while the video plays (F3, F4, F6, F7 in Infinite Mirror) */
     void SetUpscaling (bool on);
     void SetRtx (bool on);
     void SetFrameGeneration (bool on);
+    void SetHdr (bool on);
     void SetNeuralRendering (bool on);
     void SetNeuralIntensity (float v);
     bool Closed () const { return closed; }
@@ -60,7 +63,7 @@ public:
 private:
     static const UINT kBuffers = 3;
     static const int kAllocators = 3;
-    enum { SRV_SOURCE, SRV_UPSCALED, SRV_NEURAL, SRV_RTX, SRV_COUNT };
+    enum { SRV_SOURCE, SRV_UPSCALED, SRV_NEURAL, SRV_RTX, SRV_HDR, SRV_COUNT };
     enum Upscaler { UP_NONE, UP_FSR1, UP_RTX };
 
     GstElement *sink;
@@ -103,8 +106,16 @@ private:
     ComPtr<ID3D12Resource> upscaled;           /* as big as the picture is shown */
     int up_w = 0, up_h = 0;
     RtxUpscaler rtx;
-    bool rtx_failed = false;                   /* not on this card or driver: not tried again */
+    int rtx_does = 0;                          /* RtxUpscaler::ENLARGE, HDR */
+    int rtx_failed = 0;                        /* the same: not on this card or driver, not tried again */
     int up_reported = -1;                      /* last Upscaler told to the GUI */
+    HdrConverter hdr;
+    HdrScreen screen;
+    ComPtr<IDXGIFactory1> screen_factory;      /* tells when the screens change */
+    HMONITOR screen_monitor = nullptr;
+    int screen_check = 0;
+    bool hdr_on = false;                       /* the back buffers are HDR10, everything after RTX or hdr is too */
+    int hdr_reported = -1;
     FrameGeneration fg;
     NeuralRenderer nr;
     unsigned nr_generation = 0;
@@ -127,9 +138,15 @@ private:
     void ReleaseSwapChain ();
     bool GetBuffers ();
     void Resize (int w, int h);
+    void RebuildSwapChain ();
+    void SetColours ();
+    void FollowScreen ();
+    DXGI_FORMAT BackFormat () const { return hdr_on ? DXGI_FORMAT_R10G10B10A2_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM; }
+    bool CreateDrawing ();
     bool EnsureSource (int w, int h, DXGI_FORMAT format);
     bool EnsureUpscaled (int w, int h);
     Upscaler ChooseUpscaler (int w, int h);
+    void ReportHdr (int how);
     void StartNeuralRendering ();
     void WaitIdle ();
     void Render (GstD3D12Frame *frame);

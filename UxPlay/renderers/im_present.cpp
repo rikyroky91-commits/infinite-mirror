@@ -89,12 +89,7 @@ bool Presenter::CreatePipeline () {
     pd.RasterizerState.DepthClipEnable = TRUE;
     pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
     pd.NumRenderTargets = 1;
-    pd.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
     pd.SampleDesc.Count = 1;
-    if (FAILED(dev->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&pso)))) {
-        GST_ERROR("pipeline state failed");
-        return false;
-    }
     /* render targets: back buffers, then the upscaled picture */
     D3D12_DESCRIPTOR_HEAP_DESC hd = { D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, SRV_COUNT, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0 };
     if (FAILED(dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&srv_heap)))) return false;
@@ -102,6 +97,17 @@ bool Presenter::CreatePipeline () {
     if (FAILED(dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&rtv_heap)))) return false;
     rtv_size = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
     srv_size = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    return CreateDrawing();
+}
+
+/* what depends on the format of the back buffers */
+bool Presenter::CreateDrawing () {
+    pipeline_desc.RTVFormats[0] = BackFormat();
+    if (FAILED(dev->CreateGraphicsPipelineState(&pipeline_desc, IID_PPV_ARGS(pso.ReleaseAndGetAddressOf())))) {
+        GST_ERROR("pipeline state failed");
+        return false;
+    }
+    upscaled.Reset();
     if (want.upscaling && !fsr1.Create(dev, pipeline_desc)) im_report("@@UPSCALE unavailable shader");
     return true;
 }
@@ -153,7 +159,8 @@ void Presenter::WarmUp (GstD3D12Device *device, const Options &o) {
         MotionEstimator motion;
         motion.Create(p.dev, 1920, 1080);
     }
-    if (o.upscaling && o.rtx) p.rtx.Create(p.dev, 1280, 720, 1920, 1080);
+    if (o.upscaling && o.rtx) p.rtx.Create(p.dev, 1280, 720, 1920, 1080, RtxUpscaler::ENLARGE);
+    if (o.hdr) p.rtx.Create(p.dev, 1280, 720, 1920, 1080, RtxUpscaler::HDR);
 }
 
 Presenter::~Presenter () {
@@ -166,6 +173,7 @@ Presenter::~Presenter () {
         src.Reset();
         upscaled.Reset();
         rtx.Destroy();
+        hdr.Destroy();
         for (int i = 0; i < kAllocators; i++) gst_clear_buffer(&held[i]);
     }
     window.Close();
@@ -195,7 +203,7 @@ bool Presenter::CreateSwapChain (int w, int h) {
     DXGI_SWAP_CHAIN_DESC1 desc = {};
     desc.Width = w;
     desc.Height = h;
-    desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    desc.Format = BackFormat();
     desc.SampleDesc.Count = 1;
     desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
     desc.BufferCount = kBuffers;
@@ -223,10 +231,11 @@ bool Presenter::CreateSwapChain (int w, int h) {
         if (waitable) WaitForSingleObjectEx(waitable, 100, FALSE);   /* it starts signalled; see Present() */
     }
     factory->MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
+    SetColours();
     bb_w = w;
     bb_h = h;
     if (!GetBuffers()) return false;
-    if (fg.OwnsSwapChain() && !fg.CreateGenerator(dev, swap.Get(), w, h)) {
+    if (fg.OwnsSwapChain() && !fg.CreateGenerator(dev, swap.Get(), w, h, hdr_on)) {
         /* keep AMD's swap chain: it presents normally while generation is off */
         im_report("@@FG unavailable the frame generation context could not be created on this GPU");
     }
@@ -252,14 +261,61 @@ void Presenter::Resize (int w, int h) {
     WaitIdle();
     fg.DestroyGenerator(swap.Get());
     for (UINT i = 0; i < kBuffers; i++) back[i].Reset();
-    HRESULT hr = swap->ResizeBuffers(kBuffers, w, h, DXGI_FORMAT_R8G8B8A8_UNORM, swap_flags);
+    HRESULT hr = swap->ResizeBuffers(kBuffers, w, h, BackFormat(), swap_flags);
     if (FAILED(hr)) {
         GST_WARNING("ResizeBuffers failed: 0x%08lx", (unsigned long) hr);
     } else {
         bb_w = w;
         bb_h = h;
+        SetColours();
     }
-    if (GetBuffers() && fg.OwnsSwapChain()) fg.CreateGenerator(dev, swap.Get(), bb_w, bb_h);
+    if (GetBuffers() && fg.OwnsSwapChain()) fg.CreateGenerator(dev, swap.Get(), bb_w, bb_h, hdr_on);
+}
+
+void Presenter::SetColours () {
+    if (hdr_on && FAILED(swap->SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020)))
+        GST_WARNING("the swap chain does not take the HDR10 colour space");
+}
+
+void Presenter::RebuildSwapChain () {
+    int w = bb_w > 0 ? bb_w : std::max(window.Width(), 1), h = bb_h > 0 ? bb_h : std::max(window.Height(), 1);
+    WaitIdle();
+    ReleaseSwapChain();
+    if (!CreateSwapChain(w, h)) {
+        GST_ERROR("could not rebuild the swap chain");
+        if (want.frame_generation) im_report("@@FG unavailable the video window could not be rebuilt");
+    }
+}
+
+/* HDR as long as it is wanted and the screen has it switched on: that may change while the video plays, in Windows or
+ * by moving the window to another screen */
+void Presenter::FollowScreen () {
+    if (want.hdr && screen_check-- <= 0) {
+        screen_check = 60;
+        HMONITOR monitor = MonitorFromWindow(window.Handle(), MONITOR_DEFAULTTONEAREST);
+        if (!screen_factory || !screen_factory->IsCurrent() || monitor != screen_monitor) {
+            screen_monitor = monitor;
+            CreateDXGIFactory1(IID_PPV_ARGS(screen_factory.ReleaseAndGetAddressOf()));
+            screen = im_hdr_screen(window.Handle());
+            const char *test = getenv("IM_HDR");                   /* "sdr": as if HDR were off in Windows */
+            if (test && !strcmp(test, "sdr")) screen.on = false;
+        }
+        if (!screen.on) ReportHdr(0);
+    }
+    const bool now = want.hdr && screen.on;
+    if (now == hdr_on) return;
+    WaitIdle();
+    hdr_on = now;
+    CreateDrawing();
+    RebuildSwapChain();
+}
+
+/* 0 = the screen is not in HDR, 1 = our converter, 2 = RTX Video HDR */
+void Presenter::ReportHdr (int how) {
+    if (how == hdr_reported) return;
+    hdr_reported = how;
+    if (how) im_report("@@HDR on %s %.0f %.0f", how == 2 ? "rtx" : "own", screen.white, screen.peak);
+    else im_report("@@HDR unavailable screen");
 }
 
 /* ------------------------------------------------------------------ textures */
@@ -284,7 +340,7 @@ bool Presenter::EnsureSource (int w, int h, DXGI_FORMAT format) {
 bool Presenter::EnsureUpscaled (int w, int h) {
     if (upscaled && up_w == w && up_h == h) return true;
     WaitIdle();
-    upscaled = im_texture(dev, w, h, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, IM_SHADER_READ);
+    upscaled = im_texture(dev, w, h, BackFormat(), D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, IM_SHADER_READ);
     if (!upscaled) return false;
     dev->CreateShaderResourceView(upscaled.Get(), NULL, SrvCpu(SRV_UPSCALED));
     dev->CreateRenderTargetView(upscaled.Get(), NULL, Rtv(kBuffers));
@@ -294,18 +350,28 @@ bool Presenter::EnsureUpscaled (int w, int h) {
 }
 
 Presenter::Upscaler Presenter::ChooseUpscaler (int w, int h) {
-    if (!want.upscaling || (w <= src_w && h <= src_h) || w > 8192 || h > 8192) return UP_NONE;
-    if (want.rtx && src_format == DXGI_FORMAT_R8G8B8A8_UNORM && w <= 4096 && h <= 4096 && w >= 256 && h >= 256 &&
-        !rtx_failed) {
-        if (rtx.Ready() && rtx.Fits(src_w, src_h, w, h)) return UP_RTX;
-        WaitIdle();
-        if (rtx.Create(dev, src_w, src_h, w, h)) {
-            dev->CreateShaderResourceView(rtx.Output(), NULL, SrvCpu(SRV_RTX));
-            return UP_RTX;
-        }
-        rtx_failed = true;
+    const int enlarge = RtxUpscaler::ENLARGE, to_hdr = RtxUpscaler::HDR;
+    const bool bigger = want.upscaling && (w > src_w || h > src_h) && w <= 8192 && h <= 8192;
+    rtx_does = 0;
+    if (src_format == DXGI_FORMAT_R8G8B8A8_UNORM) {
+        if (bigger && want.rtx && w <= 4096 && h <= 4096 && w >= 256 && h >= 256) rtx_does |= enlarge;
+        if (hdr_on) rtx_does |= to_hdr;
     }
-    return fsr1.Ready() && EnsureUpscaled(w, h) ? UP_FSR1 : UP_NONE;
+    static const char *wanted = getenv("IM_HDR");                  /* "own": never RTX Video HDR, to compare */
+    if (wanted && !strcmp(wanted, "own")) rtx_failed |= to_hdr;
+    /* RTX does what it can of the two, in one go */
+    while (rtx_does &= ~rtx_failed) {
+        const int out_w = rtx_does & enlarge ? w : src_w, out_h = rtx_does & enlarge ? h : src_h;
+        if (rtx.Ready() && rtx.Fits(src_w, src_h, out_w, out_h, rtx_does)) break;
+        WaitIdle();
+        if (rtx.Create(dev, src_w, src_h, out_w, out_h, rtx_does)) {
+            dev->CreateShaderResourceView(rtx.Output(), NULL, SrvCpu(SRV_RTX));
+            break;
+        }
+        rtx_failed |= rtx.Refused() ? rtx.Refused() : rtx_does;
+    }
+    if (rtx_does & enlarge) return UP_RTX;
+    return bigger && fsr1.Ready() && EnsureUpscaled(w, h) ? UP_FSR1 : UP_NONE;
 }
 
 /* the decoder's texture is only borrowed: copy it, and keep its buffer until the copy has run */
@@ -332,6 +398,8 @@ void Presenter::CopyFrame (GstD3D12Frame *frame) {
 /* draws the last frame (after copying the new one, if any) and presents it. render_lock held. */
 void Presenter::Render (GstD3D12Frame *frame) {
     if (closed || !swap) return;
+    FollowScreen();
+    if (!swap) return;
     if (window.TakeResize()) {
         int w = window.Width(), h = window.Height();
         if (w > 0 && h > 0 && (w != bb_w || h != bb_h)) Resize(w, h);
@@ -366,6 +434,20 @@ void Presenter::Render (GstD3D12Frame *frame) {
         else if (fsr1.Ready()) im_report("@@UPSCALE off %dx%d", src_w, src_h);
     }
 
+    /* without RTX Video HDR: our own converter, at the size the picture has by then */
+    if (hdr_on && !(rtx_does & RtxUpscaler::HDR)) {
+        const int w = rtx_does ? uw : src_w, h = rtx_does ? uh : src_h;
+        if (!hdr.Fits(w, h)) {
+            WaitIdle();
+            if ((!hdr.Ready() && !hdr.Create(dev)) || !hdr.Resize(w, h)) {
+                want.hdr = false;                                  /* the next picture is SDR again */
+                im_report("@@HDR unavailable converter");
+                return;
+            }
+            dev->CreateShaderResourceView(hdr.Output(), NULL, SrvCpu(SRV_HDR));
+        }
+    }
+
     /* no back buffer (the swap chain could not be rebuilt, e.g. device removed): nothing to draw on.
      * Checked before the command list is reset, so the list is never left open. */
     UINT index = swap->GetCurrentBackBufferIndex();
@@ -384,10 +466,10 @@ void Presenter::Render (GstD3D12Frame *frame) {
         dev->CreateShaderResourceView(nr.Output(), NULL, SrvCpu(SRV_NEURAL));
     }
     D3D12_GPU_DESCRIPTOR_HANDLE picture = Srv(nr_valid ? SRV_NEURAL : SRV_SOURCE);
+    ID3D12Resource *from = nr_valid ? nr.Output() : src.Get();
 
-    if (upscaler == UP_RTX) {
+    if (rtx_does) {
         /* it works in Direct3D 11, between two command lists */
-        ID3D12Resource *from = nr_valid ? nr.Output() : src.Get();
         im_barrier(list.Get(), from, IM_SHADER_READ, D3D12_RESOURCE_STATE_COPY_SOURCE);
         list->CopyResource(rtx.Input(), from);
         im_barrier(list.Get(), from, D3D12_RESOURCE_STATE_COPY_SOURCE, IM_SHADER_READ);
@@ -395,7 +477,13 @@ void Presenter::Render (GstD3D12Frame *frame) {
         rtx.Run(queue.Get());
         list->Reset(allocators[a].Get(), pso.Get());
         picture = Srv(SRV_RTX);
+        from = rtx.Output();
     }
+    if (hdr_on && !(rtx_does & RtxUpscaler::HDR)) {
+        hdr.Convert(list.Get(), from, screen);
+        picture = Srv(SRV_HDR);
+    }
+    if (hdr_on) ReportHdr(rtx_does & RtxUpscaler::HDR ? 2 : 1);
 
     list->SetGraphicsRootSignature(root_signature.Get());
     list->SetDescriptorHeaps(1, srv_heap.GetAddressOf());
@@ -508,7 +596,7 @@ void Presenter::SetRtx (bool on) {
         std::lock_guard<std::mutex> guard(render_lock);
         if (on == want.rtx || closed) return;
         want.rtx = on;
-        rtx_failed = false;
+        rtx_failed = 0;
     }
     window.Redraw();
 }
@@ -518,16 +606,22 @@ void Presenter::SetFrameGeneration (bool on) {
     {
         std::lock_guard<std::mutex> guard(render_lock);
         if (on == want.frame_generation || closed) return;
-        int w = bb_w > 0 ? bb_w : std::max(window.Width(), 1), h = bb_h > 0 ? bb_h : std::max(window.Height(), 1);
-        WaitIdle();
-        ReleaseSwapChain();
         want.frame_generation = on;
         fg.Restart();
-        if (!CreateSwapChain(w, h)) {
-            GST_ERROR("could not rebuild the swap chain");
-            im_report("@@FG unavailable the video window could not be rebuilt");
-        }
+        RebuildSwapChain();
         if (!on) im_report("@@FG off");
+    }
+    window.Redraw();
+}
+
+void Presenter::SetHdr (bool on) {
+    {
+        std::lock_guard<std::mutex> guard(render_lock);
+        if (on == want.hdr || closed) return;
+        want.hdr = on;
+        screen_check = 0;
+        hdr_reported = -1;
+        if (!on) im_report("@@HDR off");
     }
     window.Redraw();
 }
@@ -621,11 +715,20 @@ void Presenter::SaveDump () {
     FILE *fp = SUCCEEDED(dump_buffer->Map(0, NULL, (void **) &m)) ? fopen(name, "wb") : nullptr;
     if (fp) {
         UINT w = dump_layout.Footprint.Width, h = dump_layout.Footprint.Height;
-        fprintf(fp, "P6\n%u %u\n255\n", w, h);
-        std::vector<unsigned char> row((size_t) w * 3);
+        /* HDR10: two bytes for each value, 0-1023 on the PQ curve */
+        const bool ten = dump_layout.Footprint.Format == DXGI_FORMAT_R10G10B10A2_UNORM || dump_layout.Footprint.Format == DXGI_FORMAT_R10G10B10A2_TYPELESS;
+        fprintf(fp, "P6\n%u %u\n%d\n", w, h, ten ? 1023 : 255);
+        std::vector<unsigned char> row((size_t) w * (ten ? 6 : 3));
         for (UINT y = 0; y < h; y++) {
             const unsigned char *in = m + (size_t) y * dump_layout.Footprint.RowPitch;
-            for (UINT x = 0; x < w; x++) memcpy(&row[(size_t) x * 3], in + (size_t) x * 4, 3);
+            for (UINT x = 0; x < w; x++) {
+                if (!ten) memcpy(&row[(size_t) x * 3], in + (size_t) x * 4, 3);
+                else for (int c = 0; c < 3; c++) {
+                    unsigned v = ((const uint32_t *) in)[x] >> (10 * c) & 1023;
+                    row[(size_t) x * 6 + (size_t) c * 2] = (unsigned char) (v >> 8);
+                    row[(size_t) x * 6 + (size_t) c * 2 + 1] = (unsigned char) v;
+                }
+            }
             fwrite(row.data(), 1, row.size(), fp);
         }
         fclose(fp);

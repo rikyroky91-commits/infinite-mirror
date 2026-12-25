@@ -28,7 +28,7 @@ static const char kShaders[] =
     "  float2 uv = (id.xy + 0.5) * texel, q = texel * 0.25;\n"
     "  float3 c = t0.SampleLevel(s, uv - q, 0).rgb + t0.SampleLevel(s, uv + q, 0).rgb +\n"
     "             t0.SampleLevel(s, uv + float2(q.x, -q.y), 0).rgb + t0.SampleLevel(s, uv + float2(-q.x, q.y), 0).rgb;\n"
-    "  u0[id.xy] = dot(c, float3(0.299, 0.587, 0.114) * 0.25); }\n"
+    "  u0[id.xy] = dot(c, float3(0.299, 0.587, 0.114) * 0.25) * more.x; }\n"
     /* t0 = new, t1 = last, t3 = vectors of the blocks, new -> last; more.x = block size */
     "static const float2 kTaps[13] = { {0,0}, {1,0}, {-1,0}, {0,1}, {0,-1}, {2,2}, {-2,2}, {2,-2}, {-2,-2}, {4,0}, {-4,0}, {0,4}, {0,-4} };\n"
     "void attempt(float2 uv, float2 mv, float wide, float cost, inout float2 best, inout float least) {\n"
@@ -205,10 +205,10 @@ void MotionEstimator::Pass (ID3D12GraphicsCommandList *list, int index, ID3D12Pi
     list->Dispatch((UINT) (w + 7) / 8, (UINT) (h + 7) / 8, 1);
 }
 
-void MotionEstimator::RecordInput (ID3D12GraphicsCommandList *list, ID3D12Resource *picture) {
+void MotionEstimator::RecordInput (ID3D12GraphicsCommandList *list, ID3D12Resource *picture, float gain) {
     frame++;
     ID3D12Resource *now = luma[frame & 1].Get(), *srv[SRVS] = { picture };
-    const float more[6] = {};
+    const float more[6] = { gain };
     im_barrier(list, now, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     Pass(list, 0, pso_luma.Get(), srv, now, DXGI_FORMAT_R8_UNORM, width, height, more);
     im_barrier(list, now, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);

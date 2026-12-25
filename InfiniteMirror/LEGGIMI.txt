@@ -17,10 +17,11 @@ IMPOSTAZIONI
 - Codec: con "H.265 + H.264" l'iPhone sceglie; gli iPhone recenti usano H.265 sopra il 1080p.
 - Decodifica: "GPU Direct3D 12" decodifica e mostra il video interamente sulla scheda video
   (nessuna copia verso la CPU). Se hai problemi prova "GPU Direct3D 11".
-- HDR 10-bit: lo schermo usa una superficie a 10 bit e il percorso resta a 10 bit/HDR10 (PQ).
+- HDR originale dell'iPhone: lo schermo usa una superficie a 10 bit e il percorso resta a 10 bit/HDR10 (PQ).
   Funziona solo se l'iPhone INVIA HDR: nel pannello "Stato" la riga HDR ti dice cosa arriva davvero.
   Per vederlo serve anche "Usa HDR" attivo in Impostazioni Windows → Schermo.
-- Upscaling, Frame generation e DLSS 5 (tutte le sorgenti, solo con "GPU Direct3D 12", non con HDR):
+- Upscaling, Frame generation, Da SDR a HDR e DLSS 5 (tutte le sorgenti, solo con "GPU Direct3D 12",
+  non insieme a "HDR originale dell'iPhone"):
   il video viene mostrato da una finestra DirectX 12 di Infinite Mirror, che può elaborarlo.
     Upscaling (F3)   – quando la finestra (o lo schermo intero) è più grande del video. Con una NVIDIA RTX
                        usa RTX Video Super Resolution, l'IA del driver, che pulisce anche i difetti di
@@ -34,6 +35,10 @@ IMPOSTAZIONI
                        Su una grafica integrata a schermo intero può non tenere il passo e perdere
                        fotogrammi reali: il registro lo segnala. I file amd_fidelityfx_*.dll devono
                        restare accanto a uxplay.exe.
+    Da SDR a HDR (F7) – per schermi HDR, con "Usa HDR" acceso in Windows (Win + Alt + B). Con una NVIDIA RTX
+                       usa RTX Video HDR, l'IA del driver; altrimenti un convertitore di Infinite Mirror.
+                       Le luci diventano più forti, il resto resta alla luminosità normale. Se l'HDR di
+                       Windows è spento il video resta SDR e la conversione parte quando lo accendi.
     DLSS 5 (F6)      – sperimentale. Ricrea luce e materiali con l'IA. Infinite Mirror non include file NVIDIA:
                        con il pulsante "DLSS 5…" ognuno sceglie il proprio nvngx_dlssnr.dll, che viene copiato
                        in %LOCALAPPDATA%\InfiniteMirror\dlss. La finestra mostra scheda video, versione e firma.
@@ -44,7 +49,7 @@ IMPOSTAZIONI
                        Se è troppo lento per gli FPS del video lavora a una risoluzione più bassa.
                        Intensità: neuralIntensity=0..200 in settings.ini (100 = normale).
   Con la frame generation attiva la riga FPS mostra "reali → mostrati", per esempio "30 → 60 (generati)".
-  F3, F4 e F6 funzionano anche mentre guardi: per qualche secondo compare lo stato in sovrimpressione.
+  F3, F4, F6 e F7 funzionano anche mentre guardi: per qualche secondo compare lo stato in sovrimpressione.
 - Latenza:
     Ultra        – ogni fotogramma va a schermo appena decodificato; se lo schermo è più lento tiene
                    solo il più recente (mai ritardo accumulato). Priorità alta, audio WASAPI a bassa
@@ -69,8 +74,9 @@ FINESTRA VIDEO E SCORCIATOIE (con la finestra video in primo piano)
           Adatta  = immagine intera con bande nere
           Riempi  = riempie la finestra tagliando i bordi
           Stira   = riempie deformando
-    F3  – upscaling sì/no      F4 – frame generation sì/no      F6 – DLSS 5 sì/no
-          (con "GPU Direct3D 12" e HDR spento)
+    F3  – upscaling sì/no      F4 – frame generation sì/no
+    F6  – DLSS 5 sì/no         F7 – da SDR a HDR sì/no
+          (con "GPU Direct3D 12" e "HDR originale dell'iPhone" spento)
     F5  – mouse e tastiera al telefono / al PC (Android e iPhone)
   Quando la tastiera è del telefono, Esc va al telefono: per uscire dallo schermo intero usa F11.
   Adattamento, statistiche e schermo intero si cambiano anche dall'app mentre il ricevitore è acceso.
@@ -143,7 +149,8 @@ NINTENDO SWITCH (CONSOLE CON ATMOSPHÈRE)
     dock si fermano prima (per esempio a 1600x900) arrivano a 720p finché non accendi "Scale other
     docked sizes up to 1080p". In portatile i giochi disegnano a 720p: serve ReverseNX-RT, dall'overlay
     (Ultrahand/Tesla) → ReverseNX-RT → Docked, salva per quel gioco, poi chiudilo e riaprilo.
-    Quando arriva 720p il registro dice quale dei casi è.
+    Quando arriva 720p il registro dice quale dei casi è, e accanto alla risoluzione compare quella a
+    cui disegna il gioco, per esempio "1280 x 720 · il gioco disegna 1600 x 900".
   - CAVO USB: la qualità resta sempre piena (la console la abbassa da sola soltanto in rete).
     1. Sulla console: app Switch Frame Tap → Stream → Connection → "USB - PC viewer" (in NXBeam:
        overlay → USB mode), poi riavvia la console.
@@ -152,7 +159,7 @@ NINTENDO SWITCH (CONSOLE CON ATMOSPHÈRE)
     3. La prima volta l'app chiede di assegnare alla Switch il driver WinUSB, già presente in Windows:
        rispondi Sì e accetta il permesso di amministratore. Se l'hai già fatto con Zadig, NXBeam o il
        programma di Switch Frame Tap non serve. Tieni chiusi gli altri visualizzatori.
-    Provato con una console simulata, non ancora con una vera.
+    Provato su una console vera a 720p; a 1080p per ora solo con una console simulata.
   - RETE: meglio 5 GHz, o cavo per il PC; funziona anche la modalità diretta (hotspot del PC).
   - Attenzione: usare il firmware modificato online espone al ban di Nintendo. Usalo offline o
     con emuMMC e a tuo rischio.
