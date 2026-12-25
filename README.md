@@ -1,8 +1,8 @@
 # Infinite Mirror
 
-**Duplica lo schermo dell'iPhone su Windows con un ritardo minimo, fino al 4K e con l'HDR già predisposto. Ti mostra anche *perché* scatta, quando scatta.**
+**iPhone, Android e Nintendo Switch su Windows con un ritardo minimo, fino al 4K. Ti mostra anche *perché* scatta, quando scatta.**
 
-**Novità: anche la Nintendo Switch** (con Atmosphère e Switch Frame Tap o NXBeam), via rete, con la stessa finestra video, le stesse statistiche e la stessa diagnostica.
+Tre sorgenti, la stessa finestra video e la stessa diagnostica: **iPhone e iPad** (AirPlay), **Android** (con il desktop di Samsung DeX senza fili) e **Nintendo Switch** (con Atmosphère e Switch Frame Tap o NXBeam). Mouse e tastiera del PC possono comandare il telefono.
 
 Gratis, open source, portatile: niente installazione, niente pubblicità, niente account.
 
@@ -37,13 +37,36 @@ Con un clic il PC crea la propria rete Wi-Fi (Hotspot mobile di Windows, a 5 GHz
 - Fino a **3840×2160** in H.265.
 - Percorso **HDR10 a 10 bit** dalla decodifica allo schermo, pronto se l'iPhone invia HDR. L'app ti dice in tempo reale se l'HDR sta arrivando davvero.
 
-### ✨ AMD FSR: upscaling e frame generation (iPhone e Switch)
-- Infinite Mirror mostra il video in una **finestra DirectX 12 propria**, che può applicare AMD FidelityFX a qualsiasi sorgente.
-- **Upscaling FSR 1** (EASU + RCAS): quando la finestra o lo schermo intero sono più grandi del video, lo ingrandisce in modo più nitido del normale ingrandimento. Lavora sul singolo fotogramma, quindi va bene per il video. L'upscaling di FSR 2/3 non è adatto, perché chiede i vettori di movimento che solo un gioco fornisce.
-- **Frame generation FSR 3** (x2): un fotogramma generato tra ogni coppia di fotogrammi reali. Per esempio 30 FPS su uno schermo a 60 Hz diventano 60. Si attiva da sola quando lo schermo va almeno a 1,7 volte gli FPS del video: su uno schermo a 60 Hz lavora con i giochi a 30 FPS, non con quelli a 60. Funziona su qualsiasi GPU DirectX 12 (AMD, NVIDIA, Intel).
-- **Configuratore DLSS 5**: ognuno sceglie il proprio `nvngx_dlssnr.dll` (Infinite Mirror non include file NVIDIA). L'app lo copia nella sua cartella e mostra scheda video, versione e firma del file. Il motore DLSS 5 non è ancora attivo, perché NVIDIA non ha pubblicato l'interfaccia di DLSS 5 nel suo SDK.
-- **F3** accende/spegne l'upscaling e **F4** la frame generation anche mentre guardi; per qualche secondo la sovrimpressione mostra il loro stato.
-- Il pannello Stato mostra *reali → mostrati* (es. `30 → 60 (FSR 3)`), e il log spiega quando FSR è attivo, in pausa o non disponibile.
+### ✨ Upscaling, frame generation e DLSS 5
+Infinite Mirror mostra il video in una **finestra DirectX 12 propria**, uguale per tutte le sorgenti. Gli effetti si accendono anche mentre guardi:
+
+- **F3, upscaling**: quando la finestra è più grande del video. Con una NVIDIA RTX usa **RTX Video Super Resolution**, l'IA del driver, che pulisce anche i difetti di compressione; altrimenti **AMD FSR 1**, che va su qualsiasi scheda.
+- **F4, frame generation (x2)**: un fotogramma in più tra ogni coppia, calcolato con il **motore di ricerca del movimento della scheda video** (flusso ottico, Direct3D 12). Dove manca si usa AMD FSR 3. Si attiva da sola quando lo schermo va almeno a 1,7 volte gli FPS del video: 30 → 60 su uno schermo a 60 Hz, 60 → 120 su uno a 120 Hz.
+- **F6, DLSS 5 Neural Rendering** (sperimentale): ognuno porta il proprio `nvngx_dlssnr.dll`, perché Infinite Mirror non include file NVIDIA. Il pulsante **DLSS 5…** mostra versione e firma, chiede conferma se il file non è firmato da NVIDIA e lo **prova** in un processo separato, dicendo quanti millisecondi impiega. Se è troppo lento per gli FPS del video lavora a una risoluzione più bassa.
+
+Misure su RTX 3080 Ti, con scene di prova sintetiche (PSNR rispetto all'immagine vera, più alto è meglio):
+
+| Upscaling, 720p H.264 → 4K | Qualità | Tempo |
+|---|---|---|
+| Ingrandimento normale (bilineare) | 25,2 dB | – |
+| AMD FSR 1 | 25,7 dB | 0,4 ms |
+| **RTX Video Super Resolution** | **27,6 dB** | circa 1,3 ms |
+
+| Fotogramma generato, 1080p | Movimento veloce | Movimento lento | Tempo a 4K |
+|---|---|---|---|
+| Media dei due fotogrammi | 16,9 dB | 20,3 dB | – |
+| AMD FSR 3 da solo | 18,3 dB | 22,6 dB | 3,9 ms |
+| **Infinite Mirror (flusso ottico)** | **27,0 dB** | **33,9 dB** | **1,9 ms** |
+
+### 🤖 Android, e DeX senza fili
+- Scegli **Sorgente → Android / Samsung DeX**. Con il cavo USB basta il debug USB; **senza cavo** si abbina una volta sola con il codice a 6 cifre del *Debug wireless* (pulsante **Telefoni…**). Sul telefono non si installa niente.
+- **Lo schermo del telefono**: fino a 4K60 in H.265 o H.264, audio compreso (Android 11 o successivo), volendo con lo schermo del telefono spento.
+- **Desktop wireless (DeX)**: il telefono apre un secondo schermo per il PC e resta libero. Con **Android 17** è il desktop completo; da Android 10 a 16 è un secondo schermo con le app, senza la barra di DeX.
+- Usa il server di **[scrcpy](https://github.com/Genymobile/scrcpy)**, non modificato, con un ricevitore scritto da zero che entra nella stessa finestra video di iPhone e Switch.
+
+### ⌨️ Mouse e tastiera del PC sul telefono (F5)
+- **Android**: clic, trascinamento, rotella, tastiera con accenti e simboli, appunti condivisi. Nello specchio il tasto destro è *Indietro* e la rotella premuta è *Home*; nel desktop i tasti sono quelli di un PC.
+- **iPhone e iPad**: AirPlay non ha un canale di ritorno, quindi il PC si presenta come **tastiera e mouse Bluetooth**. Si abbina da Impostazioni → Bluetooth; per il puntatore serve AssistiveTouch (Accessibilità → Tocco). Serve un adattatore Bluetooth che possa fare da periferica: se non può, l'app lo dice. **Funzione nuova, non ancora provata con un iPhone vero.**
 
 ### 🎮 Nintendo Switch (firmware modificato)
 - Scegli **Sorgente → Nintendo Switch** e premi Avvia: l'app **trova la console da sola** (annuncio della console, poi ricerca nella rete locale, e ricorda l'ultimo indirizzo). Puoi anche scrivere l'IP a mano.
@@ -55,7 +78,8 @@ Con un clic il PC crea la propria rete Wi-Fi (Hotspot mobile di Windows, a 5 GHz
 ### 🖥️ Comodità
 - **F11** / doppio clic / Alt+Invio: schermo intero. **Esc**: esci.
 - **F2**: adattamento *Adatta* (bande nere), *Riempi* (taglia i bordi) o *Stira*.
-- **F3** / **F4**: upscaling FSR 1 / frame generation FSR 3 sì o no, mentre guardi.
+- **F3** / **F4** / **F6**: upscaling, frame generation, DLSS 5 sì o no, mentre guardi. **F5**: mouse e tastiera al telefono o al PC.
+- Lo schermo del PC non si spegne mentre guardi.
 - Risoluzione, FPS, codec e latenza (Ultra, Sincronizzata, Fluida con buffer regolabile) configurabili, con impostazioni salvate.
 - PIN opzionale, regola del firewall con un clic, una sola istanza alla volta.
 
@@ -79,7 +103,9 @@ I valori dipendono da iPhone, rete e PC: l'app li mostra per la tua configurazio
 - **Il collegamento peer-to-peer di Apple (AWDL) esiste solo sui dispositivi Apple.** La modalità diretta usa l'hotspot di Windows, che è l'equivalente più vicino.
 - **Switch: niente USB per ora, massimo 1080p e solo SDR.** Lo decide la console. L'USB è previsto in una versione successiva.
 - **La frame generation aggiunge ritardo**: circa un fotogramma reale (≈33 ms a 30 FPS). Rende il movimento più fluido, ma non più reattivo. I fotogrammi generati possono mostrare piccoli difetti nei movimenti rapidi.
-- **FSR 1 non è un'IA**: rende più nitidi i bordi, ma non può inventare i dettagli che il video compresso ha perso.
+- **DLSS 5 è fatto per i giochi, non per i video**, e ufficialmente solo per le RTX 50. Su altre schede servono file modificati da altri: eseguono codice sul tuo PC e Infinite Mirror non può controllarli. Il motore è stato verificato con un file di prova, non con quelli che circolano in rete.
+- **DeX completo senza fili chiede Android 17.** Con One UI 7 o precedenti la strada è lo *Schermo wireless* di Windows (Miracast), con DeX avviato dal telefono.
+- **Le app protette restano nere** (film in streaming, alcune banche): lo decide il telefono.
 - **Il firmware modificato usato online può portare al ban** dell'account o della console da parte di Nintendo: è una tua scelta e un tuo rischio.
 - **L'iPhone ha un ritardo suo**, per catturare e comprimere lo schermo (tipicamente 80–150 ms totali). Infinite Mirror elimina il ritardo aggiunto dal PC, non quello del telefono.
 
@@ -90,6 +116,8 @@ I valori dipendono da iPhone, rete e PC: l'app li mostra per la tua configurazio
 3. Premi **Avvia ricevitore**.
 4. Sull'iPhone: Centro di Controllo → **Duplica schermo** → scegli *Infinite Mirror*.
 
+**Android:** *Sorgente → Android / Samsung DeX*, poi **Telefoni…** la prima volta (le istruzioni sono nella finestra) e **Avvia (Android)**.
+
 Requisiti: Windows 10/11 a 64 bit, iPhone o iPad con iOS recente, stessa rete Wi-Fi oppure modalità diretta (serve una scheda Wi-Fi nel PC).
 
 **Nintendo Switch:** console con [Atmosphère](https://github.com/Atmosphere-NX/Atmosphere) e Switch Frame Tap (o NXBeam) in modalità Rete. Nell'app scegli *Sorgente → Nintendo Switch (CFW, via rete)*, premi **Avvia (Switch)** e avvia un gioco.
@@ -99,24 +127,32 @@ Requisiti: Windows 10/11 a 64 bit, iPhone o iPad con iOS recente, stessa rete Wi
 Serve [MSYS2](https://www.msys2.org). Nel terminale **UCRT64**:
 
 ```bash
-pacman -S --needed mingw-w64-ucrt-x86_64-{gcc,cmake,ninja,pkgconf,libplist,openssl,gstreamer,gst-plugins-base,gst-plugins-good,gst-plugins-bad,gst-libav}
+pacman -S --needed mingw-w64-ucrt-x86_64-{gcc,cmake,ninja,pkgconf,libplist,openssl,gstreamer,gst-plugins-base,gst-plugins-good,gst-plugins-bad,gst-libav,cppwinrt}
 cd InfiniteMirror
 bash build.sh
 ```
 
-`build.sh` scarica anche, una sola volta, le due DLL di frame generation firmate da AMD (FidelityFX SDK 2.4.0, `UxPlay/third_party/fidelityfx/fetch.sh`).
+`build.sh` scarica anche, una sola volta e controllandone l'impronta SHA-256, le due DLL firmate da AMD (FidelityFX SDK 2.4.0) e il pacchetto ufficiale di scrcpy 5.2 (server Android e adb).
 
 Il risultato è la cartella portatile `InfiniteMirror/dist/InfiniteMirror`, che funziona anche su PC senza MSYS2.
 
 ## Come è fatta
 
 ```
-InfiniteMirror/    app Windows nativa (Win32, C++): interfaccia, diagnostica, sovrimpressione, modalità diretta
-UxPlay/       nucleo del ricevitore AirPlay (UxPlay 1.74) con le modifiche di Infinite Mirror,
-              compresa la sorgente Nintendo Switch (renderers/nx_source.c) e la finestra
-              DirectX 12 con AMD FSR (renderers/im_presenter.cpp)
-              (elenco completo in InfiniteMirror/uxplay-modifiche.diff)
+InfiniteMirror/src/         app Windows (Win32, C++): app.h elenca le parti
+UxPlay/                     nucleo: UxPlay 1.74 (AirPlay) con le modifiche di Infinite Mirror
+  renderers/im_live.c         parte comune alle sorgenti non AirPlay (tempi, audio, statistiche)
+  renderers/nx_source.c       Nintendo Switch
+  renderers/android_source.c  Android (adb_client.c, scrcpy_proto.c)
+  renderers/im_sink.cpp       finestra video: im_window (finestra e input), im_present (disegno),
+                              im_rtxvsr / im_fsr1 (upscaling), im_motion / im_framegen (frame generation),
+                              im_dlssnr (DLSS 5)
+  renderers/ble_hid.cpp       tastiera e mouse Bluetooth per l'iPhone
+  dlss_bridge/                piccola DLL che chiama il file DLSS 5 dell'utente
+  tests/                      test automatici, Switch simulata, file DLSS 5 finto
 ```
+
+L'elenco completo delle modifiche a UxPlay è in `InfiniteMirror/uxplay-modifiche.diff`. Test: `ninja -C UxPlay/build im_tests && ctest --test-dir UxPlay/build`.
 
 L'app avvia il nucleo come processo separato e dialoga con lui tramite righe di testo:
 - **dal nucleo all'app:** statistiche, formato del video, tasti premuti nella finestra video;
@@ -128,24 +164,29 @@ L'app avvia il nucleo come processo separato e dialoga con lui tramite righe di 
 - **[Switch Frame Tap](https://github.com/TomasUribe/switch-frame-tap)** di TomasUribe: il protocollo di rete che la sorgente Switch riceve (client scritto da zero, nessun codice copiato). Grazie anche a NXBeam, SysDVR e ReverseNX-RT per le idee e gli strumenti della scena.
 - **[GStreamer](https://gstreamer.freedesktop.org)** e **[FFmpeg](https://ffmpeg.org)** (LGPL): decodifica e riproduzione.
 - **[AMD FidelityFX](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK)** (MIT): FSR 1 ([FidelityFX-FSR](https://github.com/GPUOpen-Effects/FidelityFX-FSR)) e FSR 3 Frame Generation (DLL firmate da AMD, non modificate).
+- **[scrcpy](https://github.com/Genymobile/scrcpy)** di Romain Vimont e Genymobile (Apache-2.0): il server che gira sul telefono Android, non modificato, e il suo protocollo.
+- **[video2dlssnr](https://github.com/DaniilSokolyuk/video2dlssnr)** di Daniil Sokolyuk (MIT): ha mostrato come si usa DLSS 5 su un video.
 
 ## Licenza
 
 GPL-3.0, vedi [LICENSE](LICENSE).
 
-"AirPlay", "iPhone" e "iPad" sono marchi di Apple Inc.; "Nintendo Switch" è un marchio di Nintendo. Questo progetto è indipendente e non è affiliato, approvato o sponsorizzato da Apple o da Nintendo.
+"AirPlay", "iPhone" e "iPad" sono marchi di Apple Inc.; "Nintendo Switch" è un marchio di Nintendo, "Samsung DeX" di Samsung, "RTX" e "DLSS" di NVIDIA, "Android" di Google. Questo progetto è indipendente e non è affiliato, approvato o sponsorizzato da nessuno di loro.
 
 ---
 
 ### In English
 
-**Infinite Mirror** is a free, open-source, portable AirPlay screen-mirroring receiver for Windows, built on the UxPlay core. It adds:
+**Infinite Mirror** is a free, open-source, portable screen-mirroring receiver for Windows: iPhone/iPad (AirPlay, built on the UxPlay core), Android and Nintendo Switch. It offers:
 - an *Ultra* low-latency mode that never builds up delay;
 - live diagnostics showing whether a stutter comes from the network, the iPhone or the PC;
 - a *direct mode* through the PC's own Wi-Fi hotspot;
 - GPU-only H.265 decoding up to 4K, with an end-to-end 10-bit HDR10 path;
 - an on-screen stats overlay, full screen, and fit/fill/stretch modes;
 - a Nintendo Switch source (Atmosphère + Switch Frame Tap / NXBeam, network mode) with auto-discovery;
-- its own Direct3D 12 video window with AMD FSR 1 upscaling and FSR 3 frame generation (x2), for both iPhone and Switch.
+- an Android source over USB or Wi-Fi (scrcpy's unmodified server), including a wireless desktop on a separate display (Samsung DeX on Android 17);
+- the PC's mouse and keyboard on Android, and on the iPhone as a Bluetooth keyboard and mouse (experimental);
+- its own Direct3D 12 video window with RTX Video Super Resolution or FSR 1 upscaling, and x2 frame generation driven by the GPU's hardware motion search;
+- an experimental DLSS 5 Neural Rendering engine for a runtime file supplied by the user.
 
 The UI and documentation are in Italian.

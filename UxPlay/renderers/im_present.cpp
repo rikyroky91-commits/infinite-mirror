@@ -1,0 +1,608 @@
+/*
+ * Infinite Mirror - Direct3D 12 video presenter (see im_present.h).
+ *
+ * This program is free software; you can redistribute it and/or modify it under the terms of the
+ * GNU General Public License as published by the Free Software Foundation; either version 3 of the
+ * License, or (at your option) any later version.
+ */
+
+#include "im_present.h"
+
+#include <algorithm>
+#include <mmsystem.h>
+#include <math.h>
+#include <stdio.h>
+
+static const char kShader[] =
+    "Texture2D t0 : register(t0);\n"
+    "SamplerState s0 : register(s0);\n"
+    "struct VO { float4 pos : SV_Position; float2 uv : TEXCOORD0; };\n"
+    "VO vs(uint id : SV_VertexID) {\n"
+    "  VO o; o.uv = float2((id << 1) & 2, id & 2);\n"
+    "  o.pos = float4(o.uv * float2(2, -2) + float2(-1, 1), 0, 1); return o; }\n"
+    "float4 ps(VO i) : SV_Target {\n"
+    "  uint w, h; t0.GetDimensions(w, h);\n"
+    "  float2 px = ddx(i.uv), py = ddy(i.uv);\n"
+    /* shown smaller than it is: four samples per pixel, or thin lines and small text would flicker */
+    "  if (abs(px.x) * w > 1.05 || abs(py.y) * h > 1.05) {\n"
+    "    float2 a = px * 0.25, b = py * 0.25;\n"
+    "    return float4((t0.Sample(s0, i.uv - a - b).rgb + t0.Sample(s0, i.uv + a - b).rgb +\n"
+    "                   t0.Sample(s0, i.uv - a + b).rgb + t0.Sample(s0, i.uv + a + b).rgb) * 0.25, 1); }\n"
+    "  return float4(t0.Sample(s0, i.uv).rgb, 1); }\n";
+
+/* ------------------------------------------------------------------ setup */
+
+D3D12_CPU_DESCRIPTOR_HANDLE Presenter::Rtv (UINT i) const {
+    D3D12_CPU_DESCRIPTOR_HANDLE h = rtv_heap->GetCPUDescriptorHandleForHeapStart();
+    h.ptr += (SIZE_T) i * rtv_size;
+    return h;
+}
+
+D3D12_CPU_DESCRIPTOR_HANDLE Presenter::SrvCpu (UINT i) const {
+    D3D12_CPU_DESCRIPTOR_HANDLE h = srv_heap->GetCPUDescriptorHandleForHeapStart();
+    h.ptr += (SIZE_T) i * srv_size;
+    return h;
+}
+
+D3D12_GPU_DESCRIPTOR_HANDLE Presenter::Srv (UINT i) const {
+    D3D12_GPU_DESCRIPTOR_HANDLE h = srv_heap->GetGPUDescriptorHandleForHeapStart();
+    h.ptr += (UINT64) i * srv_size;
+    return h;
+}
+
+bool Presenter::CreatePipeline () {
+    vs = im_shader(kShader, sizeof(kShader) - 1, "vs", "vs_5_0");
+    ps = im_shader(kShader, sizeof(kShader) - 1, "ps", "ps_5_0");
+    if (!vs || !ps) return false;
+    D3D12_DESCRIPTOR_RANGE range = { D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND };
+    D3D12_ROOT_PARAMETER params[2] = {};
+    params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    params[0].DescriptorTable.NumDescriptorRanges = 1;
+    params[0].DescriptorTable.pDescriptorRanges = &range;
+    params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+    params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    params[1].Constants.ShaderRegister = 0;
+    params[1].Constants.Num32BitValues = 16;
+    params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+    D3D12_STATIC_SAMPLER_DESC sampler = {};
+    sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+    sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+    sampler.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
+    sampler.MaxLOD = D3D12_FLOAT32_MAX;
+    sampler.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+    D3D12_ROOT_SIGNATURE_DESC rs = { 2, params, 1, &sampler, D3D12_ROOT_SIGNATURE_FLAG_NONE };
+    ComPtr<ID3DBlob> blob, err;
+    if (FAILED(D3D12SerializeRootSignature(&rs, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &err)) ||
+        FAILED(dev->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&root_signature)))) {
+        GST_ERROR("root signature failed");
+        return false;
+    }
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC &pd = pipeline_desc;
+    pd.pRootSignature = root_signature.Get();
+    pd.VS = { vs->GetBufferPointer(), vs->GetBufferSize() };
+    pd.PS = { ps->GetBufferPointer(), ps->GetBufferSize() };
+    pd.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+    pd.SampleMask = UINT_MAX;
+    pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+    pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+    pd.RasterizerState.DepthClipEnable = TRUE;
+    pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    pd.NumRenderTargets = 1;
+    pd.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+    pd.SampleDesc.Count = 1;
+    if (FAILED(dev->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&pso)))) {
+        GST_ERROR("pipeline state failed");
+        return false;
+    }
+    /* render targets: back buffers, then the upscaled picture */
+    D3D12_DESCRIPTOR_HEAP_DESC hd = { D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, SRV_COUNT, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0 };
+    if (FAILED(dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&srv_heap)))) return false;
+    hd = { D3D12_DESCRIPTOR_HEAP_TYPE_RTV, kBuffers + 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+    if (FAILED(dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&rtv_heap)))) return false;
+    rtv_size = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+    srv_size = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    if (want.upscaling && !fsr1.Create(dev, pipeline_desc)) im_report("@@UPSCALE unavailable shader");
+    return true;
+}
+
+bool Presenter::Init (GstD3D12Device *device, int video_w, int video_h, const Options &o) {
+    gdev = (GstD3D12Device *) gst_object_ref(device);
+    dev = gst_d3d12_device_get_device_handle(gdev);
+    want = o;
+    static bool timer = timeBeginPeriod(1) == TIMERR_NOERROR;     /* see im_rtxvsr.h */
+    (void) timer;
+
+    D3D12_COMMAND_QUEUE_DESC qd = { D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_PRIORITY_HIGH,
+                                    D3D12_COMMAND_QUEUE_FLAG_NONE, 0 };
+    if (FAILED(dev->CreateCommandQueue(&qd, IID_PPV_ARGS(&queue)))) {
+        qd.Priority = D3D12_COMMAND_QUEUE_PRIORITY_NORMAL;
+        if (FAILED(dev->CreateCommandQueue(&qd, IID_PPV_ARGS(&queue)))) return false;
+    }
+    if (FAILED(dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)))) return false;
+    fence_event = CreateEventW(NULL, FALSE, FALSE, NULL);
+    for (int i = 0; i < kAllocators; i++) {
+        if (FAILED(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocators[i])))) return false;
+    }
+    if (FAILED(dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocators[0].Get(), NULL, IID_PPV_ARGS(&list))))
+        return false;
+    list->Close();
+    if (!CreatePipeline()) return false;
+
+    const char *name = g_get_application_name();
+    wchar_t title[256] = L"";
+    MultiByteToWideChar(CP_UTF8, 0, name ? name : "Infinite Mirror", -1, title, 256);
+    /* from here on the window may ask for a redraw: it waits for the lock */
+    std::lock_guard<std::mutex> guard(render_lock);
+    if (!window.Open(this, title, video_w, video_h, want.fullscreen)) {
+        GST_ERROR("could not create the video window");
+        return false;
+    }
+    if (!CreateSwapChain(std::max(window.Width(), 1), std::max(window.Height(), 1))) return false;
+    if (want.neural_rendering) StartNeuralRendering();
+    return true;
+}
+
+Presenter::~Presenter () {
+    closed = true;
+    {
+        std::lock_guard<std::mutex> guard(render_lock);
+        WaitIdle();
+        nr.Stop();
+        ReleaseSwapChain();
+        src.Reset();
+        upscaled.Reset();
+        rtx.Destroy();
+        for (int i = 0; i < kAllocators; i++) gst_clear_buffer(&held[i]);
+    }
+    window.Close();
+    if (fence_event) CloseHandle(fence_event);
+    if (gdev) gst_object_unref(gdev);
+}
+
+/* ------------------------------------------------------------------ swap chain */
+
+bool Presenter::GetBuffers () {
+    for (UINT i = 0; i < kBuffers; i++) {
+        if (FAILED(swap->GetBuffer(i, IID_PPV_ARGS(&back[i])))) return false;
+        dev->CreateRenderTargetView(back[i].Get(), NULL, Rtv(i));
+    }
+    return true;
+}
+
+bool Presenter::CreateSwapChain (int w, int h) {
+    HWND hwnd = window.Handle();
+    IDXGIFactory2 *factory = gst_d3d12_device_get_factory_handle(gdev);
+    ComPtr<IDXGIFactory5> factory5;
+    BOOL allow = FALSE;
+    if (SUCCEEDED(factory->QueryInterface(IID_PPV_ARGS(&factory5))) &&
+        SUCCEEDED(factory5->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING, &allow, sizeof(allow)))) {
+        tearing = allow;
+    }
+    DXGI_SWAP_CHAIN_DESC1 desc = {};
+    desc.Width = w;
+    desc.Height = h;
+    desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    desc.SampleDesc.Count = 1;
+    desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    desc.BufferCount = kBuffers;
+    desc.Scaling = DXGI_SCALING_STRETCH;
+    desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+    desc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+
+    swap_flags = 0;
+    if (want.frame_generation) {
+        std::string why;
+        swap = fg.CreateSwapChain(factory, queue.Get(), hwnd, desc, why);
+        if (!swap) im_report("@@FG unavailable %s", why.c_str());
+    }
+    if (!swap) {
+        swap_flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT | (tearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0);
+        desc.Flags = swap_flags;
+        ComPtr<IDXGISwapChain1> sc1;
+        HRESULT hr = factory->CreateSwapChainForHwnd(queue.Get(), hwnd, &desc, NULL, NULL, &sc1);
+        if (FAILED(hr) || FAILED(sc1.As(&swap))) {
+            GST_ERROR("swap chain creation failed: 0x%08lx", (unsigned long) hr);
+            return false;
+        }
+        swap->SetMaximumFrameLatency(1);
+        waitable = swap->GetFrameLatencyWaitableObject();
+        if (waitable) WaitForSingleObjectEx(waitable, 100, FALSE);   /* it starts signalled; see Present() */
+    }
+    factory->MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
+    bb_w = w;
+    bb_h = h;
+    if (!GetBuffers()) return false;
+    if (fg.OwnsSwapChain() && !fg.CreateGenerator(dev, swap.Get(), w, h)) {
+        /* keep AMD's swap chain: it presents normally while generation is off */
+        im_report("@@FG unavailable the frame generation context could not be created on this GPU");
+    }
+    return true;
+}
+
+void Presenter::ReleaseSwapChain () {
+    fg.DestroyGenerator(swap.Get());
+    for (UINT i = 0; i < kBuffers; i++) back[i].Reset();
+    fg.DestroySwapChain();
+    swap.Reset();
+    if (waitable) CloseHandle(waitable);  /* GetFrameLatencyWaitableObject hands us a handle to close */
+    waitable = nullptr;
+}
+
+void Presenter::WaitIdle () {
+    if (!queue || !fence) return;
+    queue->Signal(fence.Get(), ++fence_value);
+    im_wait_fence(fence.Get(), fence_value, fence_event, 2000);
+}
+
+void Presenter::Resize (int w, int h) {
+    WaitIdle();
+    fg.DestroyGenerator(swap.Get());
+    for (UINT i = 0; i < kBuffers; i++) back[i].Reset();
+    HRESULT hr = swap->ResizeBuffers(kBuffers, w, h, DXGI_FORMAT_R8G8B8A8_UNORM, swap_flags);
+    if (FAILED(hr)) {
+        GST_WARNING("ResizeBuffers failed: 0x%08lx", (unsigned long) hr);
+    } else {
+        bb_w = w;
+        bb_h = h;
+    }
+    if (GetBuffers() && fg.OwnsSwapChain()) fg.CreateGenerator(dev, swap.Get(), bb_w, bb_h);
+}
+
+/* ------------------------------------------------------------------ textures */
+
+bool Presenter::EnsureSource (int w, int h, DXGI_FORMAT format) {
+    if (src && src_w == w && src_h == h && src_format == format) return true;
+    WaitIdle();
+    nr_valid = false;
+    src = im_texture(dev, w, h, format, D3D12_RESOURCE_FLAG_NONE, IM_SHADER_READ);
+    if (!src) {
+        GST_ERROR("could not allocate the %dx%d frame texture", w, h);
+        return false;
+    }
+    dev->CreateShaderResourceView(src.Get(), NULL, SrvCpu(SRV_SOURCE));
+    src_w = w;
+    src_h = h;
+    src_format = format;
+    fg.SceneCut();
+    return true;
+}
+
+bool Presenter::EnsureUpscaled (int w, int h) {
+    if (upscaled && up_w == w && up_h == h) return true;
+    WaitIdle();
+    upscaled = im_texture(dev, w, h, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, IM_SHADER_READ);
+    if (!upscaled) return false;
+    dev->CreateShaderResourceView(upscaled.Get(), NULL, SrvCpu(SRV_UPSCALED));
+    dev->CreateRenderTargetView(upscaled.Get(), NULL, Rtv(kBuffers));
+    up_w = w;
+    up_h = h;
+    return true;
+}
+
+Presenter::Upscaler Presenter::ChooseUpscaler (int w, int h) {
+    if (!want.upscaling || (w <= src_w && h <= src_h) || w > 8192 || h > 8192) return UP_NONE;
+    if (want.rtx && src_format == DXGI_FORMAT_R8G8B8A8_UNORM && w <= 4096 && h <= 4096 && w >= 256 && h >= 256 &&
+        !rtx_failed) {
+        if (rtx.Ready() && rtx.Fits(src_w, src_h, w, h)) return UP_RTX;
+        WaitIdle();
+        if (rtx.Create(dev, src_w, src_h, w, h)) {
+            dev->CreateShaderResourceView(rtx.Output(), NULL, SrvCpu(SRV_RTX));
+            return UP_RTX;
+        }
+        rtx_failed = true;
+    }
+    return fsr1.Ready() && EnsureUpscaled(w, h) ? UP_FSR1 : UP_NONE;
+}
+
+/* the decoder's texture is only borrowed: copy it, and keep its buffer until the copy has run */
+void Presenter::CopyFrame (GstD3D12Frame *frame) {
+    for (int i = 0; i < GST_VIDEO_MAX_PLANES; i++) {
+        if (frame->fence[i].fence) queue->Wait(frame->fence[i].fence, frame->fence[i].fence_value);
+    }
+    im_barrier(list.Get(), src.Get(), IM_SHADER_READ, D3D12_RESOURCE_STATE_COPY_DEST);
+    D3D12_TEXTURE_COPY_LOCATION dst = {}, from = {};
+    dst.pResource = src.Get();
+    dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    from.pResource = frame->data[0];
+    from.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    from.SubresourceIndex = frame->subresource_index[0];
+    const D3D12_RECT &pr = frame->plane_rect[0];
+    D3D12_BOX box = { (UINT) pr.left, (UINT) pr.top, 0, (UINT) std::min<LONG>(pr.right, pr.left + src_w),
+                      (UINT) std::min<LONG>(pr.bottom, pr.top + src_h), 1 };
+    list->CopyTextureRegion(&dst, 0, 0, 0, &from, &box);
+    im_barrier(list.Get(), src.Get(), D3D12_RESOURCE_STATE_COPY_DEST, IM_SHADER_READ);
+}
+
+/* ------------------------------------------------------------------ drawing */
+
+/* draws the last frame (after copying the new one, if any) and presents it. render_lock held. */
+void Presenter::Render (GstD3D12Frame *frame) {
+    if (closed || !swap) return;
+    if (window.TakeResize()) {
+        int w = window.Width(), h = window.Height();
+        if (w > 0 && h > 0 && (w != bb_w || h != bb_h)) Resize(w, h);
+    }
+    if (!frame && !src) return;
+    if (frame && !EnsureSource(GST_VIDEO_INFO_WIDTH(&frame->info), GST_VIDEO_INFO_HEIGHT(&frame->info),
+                               frame->data[0]->GetDesc().Format)) return;
+
+    /* where the picture goes: fit (bars) or the whole window, then the GUI's scale (fill = zoom) */
+    bool keep;
+    float dw = (float) bb_w, dh = (float) bb_h;
+    {
+        std::lock_guard<std::mutex> v(view_lock);
+        keep = keep_aspect;
+        if (keep) {
+            float s = std::min((float) bb_w / (float) src_w, (float) bb_h / (float) src_h);
+            dw = (float) src_w * s;
+            dh = (float) src_h * s;
+        }
+        dw *= scale_x;
+        dh *= scale_y;
+    }
+    float dx = ((float) bb_w - dw) / 2, dy = ((float) bb_h - dh) / 2;
+    window.SetPicture(dx, dy, dw, dh);
+
+    /* upscaling when the picture is shown bigger than it arrives; plain bilinear otherwise */
+    int uw = (int) (dw + 0.5f), uh = (int) (dh + 0.5f);
+    Upscaler upscaler = ChooseUpscaler(uw, uh);
+    if (want.upscaling && (int) upscaler != up_reported) {
+        up_reported = upscaler;
+        if (upscaler) im_report("@@UPSCALE on %dx%d %dx%d %s", src_w, src_h, uw, uh, upscaler == UP_RTX ? "rtx" : "fsr1");
+        else if (fsr1.Ready()) im_report("@@UPSCALE off %dx%d", src_w, src_h);
+    }
+
+    /* no back buffer (the swap chain could not be rebuilt, e.g. device removed): nothing to draw on.
+     * Checked before the command list is reset, so the list is never left open. */
+    UINT index = swap->GetCurrentBackBufferIndex();
+    ID3D12Resource *target = back[index].Get();
+    int a = allocator_index;
+    if (!target || !im_wait_fence(fence.Get(), allocator_fence[a], fence_event, 1000)) return;
+    gst_clear_buffer(&held[a]);
+    allocators[a]->Reset();
+    list->Reset(allocators[a].Get(), pso.Get());
+
+    if (frame) CopyFrame(frame);
+    if (!want.neural_rendering) nr_valid = false;
+    else if (frame || !nr_valid) nr_valid = nr.Record(list.Get(), src.Get(), fence_value + 1);
+    if (nr_valid && nr.Generation() != nr_generation) {
+        nr_generation = nr.Generation();
+        dev->CreateShaderResourceView(nr.Output(), NULL, SrvCpu(SRV_NEURAL));
+    }
+    D3D12_GPU_DESCRIPTOR_HANDLE picture = Srv(nr_valid ? SRV_NEURAL : SRV_SOURCE);
+
+    if (upscaler == UP_RTX) {
+        /* it works in Direct3D 11, between two command lists */
+        ID3D12Resource *from = nr_valid ? nr.Output() : src.Get();
+        im_barrier(list.Get(), from, IM_SHADER_READ, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        list->CopyResource(rtx.Input(), from);
+        im_barrier(list.Get(), from, D3D12_RESOURCE_STATE_COPY_SOURCE, IM_SHADER_READ);
+        if (!Submit()) return;
+        rtx.Run(queue.Get());
+        list->Reset(allocators[a].Get(), pso.Get());
+        picture = Srv(SRV_RTX);
+    }
+
+    list->SetGraphicsRootSignature(root_signature.Get());
+    list->SetDescriptorHeaps(1, srv_heap.GetAddressOf());
+    list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    if (upscaler == UP_FSR1) {
+        im_barrier(list.Get(), upscaled.Get(), IM_SHADER_READ, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        D3D12_CPU_DESCRIPTOR_HANDLE rtv = Rtv(kBuffers);
+        D3D12_RECT all = { 0, 0, uw, uh };
+        list->OMSetRenderTargets(1, &rtv, FALSE, NULL);
+        list->RSSetScissorRects(1, &all);
+        fsr1.Upscale(list.Get(), picture, src_w, src_h, uw, uh);
+        im_barrier(list.Get(), upscaled.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, IM_SHADER_READ);
+    }
+
+    im_barrier(list.Get(), target, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    D3D12_CPU_DESCRIPTOR_HANDLE rtv = Rtv(index);
+    const float black[4] = { 0, 0, 0, 1 };
+    D3D12_RECT all = { 0, 0, bb_w, bb_h };
+    list->OMSetRenderTargets(1, &rtv, FALSE, NULL);
+    list->ClearRenderTargetView(rtv, black, 0, NULL);
+    list->RSSetScissorRects(1, &all);
+    if (upscaler == UP_FSR1) {
+        /* the sharpening reads the upscaled picture pixel for pixel: place it on whole pixels */
+        fsr1.Sharpen(list.Get(), Srv(SRV_UPSCALED), (int) floorf((float) (bb_w - uw) / 2.0f),
+                     (int) floorf((float) (bb_h - uh) / 2.0f), uw, uh);
+    } else {
+        D3D12_VIEWPORT vp = { dx, dy, dw, dh, 0.0f, 1.0f };
+        list->RSSetViewports(1, &vp);
+        list->SetPipelineState(pso.Get());
+        list->SetGraphicsRootDescriptorTable(0, picture);
+        list->DrawInstanced(3, 1, 0, 0);
+    }
+    im_barrier(list.Get(), target, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
+
+    RECT shown = { (LONG) std::max(dx, 0.0f), (LONG) std::max(dy, 0.0f), (LONG) std::min(dx + dw, (float) bb_w),
+                   (LONG) std::min(dy + dh, (float) bb_h) };
+    fg.Prepare(list.Get(), swap.Get(), target, window.Handle(), shown, frame != nullptr);
+
+    bool dump = frame && RecordDump(target);
+    if (!Submit()) return;
+    fg.Submitted(queue.Get());
+    if (dump) SaveDump();
+    allocator_fence[a] = fence_value;
+    allocator_index = (a + 1) % kAllocators;
+    if (frame) held[a] = gst_buffer_ref(frame->buffer);
+    Present(frame != nullptr);
+}
+
+bool Presenter::Submit () {
+    if (FAILED(list->Close())) {
+        GST_ERROR("invalid command list");
+        return false;
+    }
+    ID3D12CommandList *lists[] = { list.Get() };
+    queue->ExecuteCommandLists(1, lists);
+    queue->Signal(fence.Get(), ++fence_value);
+    return true;
+}
+
+void Presenter::Present (bool new_frame) {
+    bool wait_for_screen = fg.OwnsSwapChain() || !want.show_at_once;
+    HRESULT hr = wait_for_screen ? swap->Present(1, 0) : swap->Present(0, tearing ? DXGI_PRESENT_ALLOW_TEARING : 0);
+    if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
+        GST_ELEMENT_ERROR(sink, RESOURCE, FAILED, ("The graphics device was lost"), ("Present: 0x%08lx", (unsigned long) hr));
+        closed = true;
+        return;
+    }
+    if (hr != S_OK) GST_WARNING("Present: 0x%08lx", (unsigned long) hr);
+    fg.Presented(new_frame);
+    /* Wait here until the screen has room for the next picture, not at the start of the next Render(): there the
+     * frame is already in hand and grows old while waiting, here the pipeline keeps replacing it with newer ones. */
+    if (waitable) WaitForSingleObjectEx(waitable, 100, FALSE);
+}
+
+void Presenter::Frame (GstD3D12Frame *frame) {
+    std::lock_guard<std::mutex> guard(render_lock);
+    Render(frame);
+}
+
+/* window thread: never blocks on a frame being drawn; tries again shortly instead */
+void Presenter::WindowRedraw () {
+    if (!render_lock.try_lock()) {
+        window.Redraw(15);
+        return;
+    }
+    Render(nullptr);
+    render_lock.unlock();
+}
+
+void Presenter::WindowClosed () {
+    if (!closed.exchange(true)) GST_ELEMENT_ERROR(sink, RESOURCE, NOT_FOUND, ("Output window was closed"), (NULL));
+}
+
+/* ------------------------------------------------------------------ switches */
+
+void Presenter::SetUpscaling (bool on) {
+    {
+        std::lock_guard<std::mutex> guard(render_lock);
+        if (on == want.upscaling || closed) return;
+        want.upscaling = on;
+        up_reported = -1;  /* the next picture reports whether it is upscaled */
+        if (on && !fsr1.Ready() && !fsr1.Create(dev, pipeline_desc)) im_report("@@UPSCALE unavailable shader");
+        if (!on) im_report("@@UPSCALE disabled");
+    }
+    window.Redraw();
+}
+
+void Presenter::SetRtx (bool on) {
+    {
+        std::lock_guard<std::mutex> guard(render_lock);
+        if (on == want.rtx || closed) return;
+        want.rtx = on;
+        rtx_failed = false;
+    }
+    window.Redraw();
+}
+
+/* FSR 3 needs AMD's own swap chain: the window's swap chain is rebuilt */
+void Presenter::SetFrameGeneration (bool on) {
+    {
+        std::lock_guard<std::mutex> guard(render_lock);
+        if (on == want.frame_generation || closed) return;
+        int w = bb_w > 0 ? bb_w : std::max(window.Width(), 1), h = bb_h > 0 ? bb_h : std::max(window.Height(), 1);
+        WaitIdle();
+        ReleaseSwapChain();
+        want.frame_generation = on;
+        fg.Restart();
+        if (!CreateSwapChain(w, h)) {
+            GST_ERROR("could not rebuild the swap chain");
+            im_report("@@FG unavailable the video window could not be rebuilt");
+        }
+        if (!on) im_report("@@FG off");
+    }
+    window.Redraw();
+}
+
+/* the GUI passes the file in the environment: a path cannot travel in a pipeline description */
+void Presenter::StartNeuralRendering () {
+    gunichar2 *path = g_utf8_to_utf16(g_getenv("IM_DLSSNR_RUNTIME") ? g_getenv("IM_DLSSNR_RUNTIME") : "", -1, NULL, NULL, NULL);
+    if (path && *path) {
+        nr.SetIntensity(want.neural_intensity);
+        nr.Start(dev, queue.Get(), fence.Get(), (const wchar_t *) path);
+    } else {
+        im_report("@@NR failed file|0|no DLSS 5 file has been chosen");
+        want.neural_rendering = false;
+    }
+    g_free(path);
+}
+
+void Presenter::SetNeuralRendering (bool on) {
+    {
+        std::lock_guard<std::mutex> guard(render_lock);
+        if (on == want.neural_rendering || closed) return;
+        want.neural_rendering = on;
+        nr_valid = false;
+        if (on) {
+            StartNeuralRendering();
+        } else {
+            WaitIdle();
+            nr.Stop();
+            im_report("@@NR off");
+        }
+    }
+    window.Redraw();
+}
+
+void Presenter::SetNeuralIntensity (float v) {
+    std::lock_guard<std::mutex> guard(render_lock);
+    want.neural_intensity = v;
+    nr.SetIntensity(v);
+}
+
+void Presenter::SetView (bool keep, float sx, float sy, bool redraw) {
+    {
+        std::lock_guard<std::mutex> v(view_lock);
+        keep_aspect = keep;
+        scale_x = sx;
+        scale_y = sy;
+    }
+    if (redraw) window.Redraw();
+}
+
+/* ------------------------------------------------------------------ debugging */
+
+bool Presenter::RecordDump (ID3D12Resource *target) {
+    static const char *path = g_getenv("IM_PRESENTER_DUMP"), *when = g_getenv("IM_PRESENTER_DUMP_FRAME");
+    if (!path || ++dump_frames != (when ? atoi(when) : 90)) return false;
+    D3D12_RESOURCE_DESC td = target->GetDesc();
+    UINT64 total = 0;
+    dev->GetCopyableFootprints(&td, 0, 1, 0, &dump_layout, NULL, NULL, &total);
+    D3D12_HEAP_PROPERTIES heap = { D3D12_HEAP_TYPE_READBACK };
+    D3D12_RESOURCE_DESC bd = {};
+    bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    bd.Width = total;
+    bd.Height = bd.DepthOrArraySize = bd.MipLevels = 1;
+    bd.SampleDesc.Count = 1;
+    bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    if (FAILED(dev->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST, NULL,
+                                            IID_PPV_ARGS(&dump_buffer)))) return false;
+    im_barrier(list.Get(), target, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    D3D12_TEXTURE_COPY_LOCATION to = {}, from = {};
+    to.pResource = dump_buffer.Get();
+    to.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    to.PlacedFootprint = dump_layout;
+    from.pResource = target;
+    from.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    list->CopyTextureRegion(&to, 0, 0, 0, &from, NULL);
+    im_barrier(list.Get(), target, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT);
+    return true;
+}
+
+void Presenter::SaveDump () {
+    im_wait_fence(fence.Get(), fence_value, fence_event, 2000);
+    unsigned char *m = nullptr;
+    FILE *fp = SUCCEEDED(dump_buffer->Map(0, NULL, (void **) &m)) ? fopen(g_getenv("IM_PRESENTER_DUMP"), "wb") : nullptr;
+    if (fp) {
+        UINT w = dump_layout.Footprint.Width, h = dump_layout.Footprint.Height;
+        fprintf(fp, "P6\n%u %u\n255\n", w, h);
+        for (UINT y = 0; y < h; y++)
+            for (UINT x = 0; x < w; x++) fwrite(m + (size_t) y * dump_layout.Footprint.RowPitch + x * 4, 1, 3, fp);
+        fclose(fp);
+    }
+    dump_buffer.Reset();
+}

@@ -18,29 +18,11 @@
 extern "C" {
 #endif
 
-#include <stdbool.h>
-#include <stdint.h>
-#include "../lib/logger.h"
+#include "im_live.h"
 
-typedef struct {
-    const char *target;        /* "auto", "auto:<last ip>", "<ip>" or "<ip>:<port>" */
-    const char *audiosink;     /* NULL = no audio */
-    bool video_sync;           /* true: timestamped video (paced); false: every frame shown at once */
-    int64_t audio_delay_ns;    /* extra audio delay ("-vsync <ms>", matches the video sink ts-offset) */
-    unsigned int jitter_ms;    /* audio buffer against network jitter (and video too, when synced) */
-    bool stats;                /* print "@@" reports for the GUI */
-} nx_options_t;
-
-/* Runs until the video window is closed or the process is asked to stop.
- * The video renderer must already be initialised and started (H.264 only). */
-int nx_source_run(logger_t *logger, const nx_options_t *options);
-
-/* asks the console for a keyframe (thread-safe; no-op when not connected) */
-void nx_source_request_keyframe(void);
-
-/* asks the Nintendo Switch source to stop and exit cleanly (thread-safe) */
-void nx_source_quit(void);
-bool nx_source_quit_requested(void);
+/* console: "auto", "auto:<last ip>", "<ip>" or "<ip>:<port>". Runs until the video window is closed or
+ * im_live_quit(). The video renderer must already be initialised and started (H.264 only). */
+void nx_source_run(logger_t *logger, const char *console, const im_live_options_t *options);
 
 #ifdef __cplusplus
 }

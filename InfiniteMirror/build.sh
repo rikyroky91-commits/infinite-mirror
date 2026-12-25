@@ -22,9 +22,14 @@ ninja -C "$UXPLAY_BUILD"
 
 echo "== build GUI"
 mkdir -p obj
-windres src/app.rc -O coff -o obj/app.res
-g++ -O2 -std=c++17 -municode -mwindows -static -static-libgcc -static-libstdc++ \
-    src/main.cpp obj/app.res -o obj/InfiniteMirror.exe -lcomctl32 -lshell32 -lole32 -loleaut32 -luuid -lws2_32 -liphlpapi -lwlanapi -ldxgi -lcomdlg32 -lversion -lwintrust -lcrypt32
+windres --use-temp-file src/app.rc -O coff -o obj/app.res
+SRC="main ui settings receiver reports overlay network hotspot firewall android dlss util"
+for f in $SRC; do
+    g++ -O2 -std=c++17 -Wall -Wextra -Wno-missing-field-initializers -Wno-cast-function-type -municode -c "src/$f.cpp" -o "obj/$f.o" &
+done
+for job in $(jobs -p); do wait "$job"; done
+g++ -municode -mwindows -static -static-libgcc -static-libstdc++ $(printf 'obj/%s.o ' $SRC) obj/app.res -o obj/InfiniteMirror.exe \
+    -lcomctl32 -lshell32 -lole32 -loleaut32 -luuid -lws2_32 -liphlpapi -lwlanapi -ldxgi -lcomdlg32 -lversion -lwintrust -lcrypt32
 
 echo "== assemble $DIST"
 rm -rf "$DIST"
@@ -45,6 +50,16 @@ FFX=../UxPlay/third_party/fidelityfx
 cp "$FFX"/bin/amd_fidelityfx_loader_dx12.dll "$FFX"/bin/amd_fidelityfx_framegeneration_dx12.dll "$DIST/"
 cp "$FFX/docs/license.md" "$DIST/LICENSE-AMD-FidelityFX-MIT.txt"
 cp ../UxPlay/third_party/fsr1/license.txt "$DIST/LICENSE-AMD-FSR1-MIT.txt"
+
+# DLSS 5: the bridge to the file each user brings (nothing from NVIDIA is shipped)
+cp "$UXPLAY_BUILD/nvngx.dll_dlssnr.dll" "$DIST/"
+
+# Android: adb and scrcpy's server (Apache-2.0, official files, downloaded once)
+SCRCPY=../UxPlay/third_party/scrcpy
+[ -f "$SCRCPY/bin/scrcpy-server" ] || bash "$SCRCPY/fetch.sh"
+mkdir -p "$DIST/adb"
+cp "$SCRCPY"/bin/{adb.exe,AdbWinApi.dll,AdbWinUsbApi.dll,scrcpy-server} "$DIST/adb/"
+cp "$SCRCPY/bin/LICENSE.txt" "$DIST/LICENSE-scrcpy-Apache2.txt"
 cp ../UxPlay/LICENSE "$DIST/LICENSE-UxPlay-GPL3.txt"
 cp LEGGIMI.txt uxplay-modifiche.diff "$DIST/"
 du -sh "$DIST"

@@ -1,15 +1,16 @@
-Infinite Mirror — iPhone/iPad (AirPlay) e Nintendo Switch su Windows
-====================================================================
+Infinite Mirror — iPhone/iPad (AirPlay), Android / Samsung DeX e Nintendo Switch su Windows
+===========================================================================================
 
 AVVIO
 1. Apri InfiniteMirror.exe (la cartella può stare dove vuoi, non serve installare nulla).
-2. La prima volta premi "Sblocca nel firewall (una volta)" e conferma la richiesta di Windows.
+2. La prima volta premi "Sblocca firewall" e conferma la richiesta di Windows.
    In alternativa, quando Windows Firewall chiede di consentire "uxplay", scegli le reti PRIVATE.
    Se il firewall lo blocca, l'iPhone non vedrà il PC.
 3. Premi "Avvia ricevitore".
 4. Sull'iPhone: Centro di Controllo → Duplica schermo → scegli il nome impostato.
    iPhone e PC devono essere sulla stessa rete Wi-Fi.
    Nella finestra video: Alt+Invio = schermo intero.
+Per Android e per la Switch vedi le sezioni più sotto.
 
 IMPOSTAZIONI
 - Risoluzione / FPS: vengono annunciate all'iPhone, che si adegua. 1440p e 4K richiedono H.265.
@@ -19,35 +20,31 @@ IMPOSTAZIONI
 - HDR 10-bit: lo schermo usa una superficie a 10 bit e il percorso resta a 10 bit/HDR10 (PQ).
   Funziona solo se l'iPhone INVIA HDR: nel pannello "Stato" la riga HDR ti dice cosa arriva davvero.
   Per vederlo serve anche "Usa HDR" attivo in Impostazioni Windows → Schermo.
-- Upscaling AMD FSR 1 / Frame generation FSR 3 (iPhone e Switch, solo con "GPU Direct3D 12", non con HDR):
-  il video viene mostrato da una finestra DirectX 12 di Infinite Mirror che applica AMD FidelityFX.
-    Upscaling FSR 1  – quando la finestra (o lo schermo intero) è più grande del video, lo ingrandisce
-                       con FSR 1 (EASU) e lo rende più nitido (RCAS) invece del normale ingrandimento.
-                       Lavora sul singolo fotogramma, quindi è adatto al video; FSR 2/3 "upscaling"
-                       invece richiede i vettori di movimento di un gioco e su un video lascerebbe scie.
-    Frame gen. FSR 3 – inserisce un fotogramma generato tra ogni coppia di fotogrammi reali (x2):
+- Upscaling, Frame generation e DLSS 5 (tutte le sorgenti, solo con "GPU Direct3D 12", non con HDR):
+  il video viene mostrato da una finestra DirectX 12 di Infinite Mirror, che può elaborarlo.
+    Upscaling (F3)   – quando la finestra (o lo schermo intero) è più grande del video. Con una NVIDIA RTX
+                       usa RTX Video Super Resolution, l'IA del driver, che pulisce anche i difetti di
+                       compressione; altrimenti AMD FSR 1. Per usare sempre FSR 1: rtx=0 in settings.ini.
+    Frame gen. (F4)  – inserisce un fotogramma generato tra ogni coppia di fotogrammi reali (x2):
                        30 FPS su schermo a 60 Hz diventano 60, 60 FPS su schermo a 120 Hz diventano 120.
-                       Si attiva da sola solo quando lo schermo va almeno a 1,7 volte gli FPS del
-                       video (altrimenti resta in pausa e il log lo spiega). Su uno schermo a 60 Hz
-                       quindi lavora con i giochi a 30 FPS, non con quelli a 60. Aggiunge circa un fotogramma reale
-                       di ritardo (≈33 ms a 30 FPS, ≈17 ms a 60 FPS): per i giochi veloci valuta tu.
-                       Su una grafica integrata (es. Intel UHD) a schermo intero può non tenere il
-                       passo e perdere fotogrammi reali: il log lo segnala; in quel caso spegni FSR 1
-                       (F3) o usa una finestra più piccola.
-                       Funziona su qualsiasi scheda video DirectX 12 (AMD, NVIDIA, Intel); i due file
-                       amd_fidelityfx_*.dll devono restare accanto a uxplay.exe.
-  Con la frame generation attiva la riga FPS mostra "reali → mostrati", per esempio "30 → 60 (FSR 3)".
-  Si accendono e spengono anche mentre guardi: F3 = upscaling, F4 = frame generation. Per qualche
-  secondo compare in sovrimpressione il loro stato (acceso, attivo, in pausa e perché).
-  Con "GPU Direct3D 12" e HDR spento il video usa sempre questa finestra, anche con FSR spento.
-- DLSS 5… (configuratore): Infinite Mirror non include file NVIDIA. Ognuno sceglie il proprio
-  nvngx_dlssnr.dll (DLSS 5 Neural Rendering) con "Scegli file…": viene copiato in
-  %LOCALAPPDATA%\InfiniteMirror\dlss, solo per il tuo utente di Windows. Il configuratore mostra la
-  scheda video (DLSS richiede una NVIDIA RTX), la versione del file e la sua firma digitale
-  (originale NVIDIA, non firmato o modificato). "Apri cartella" apre la cartella, "Togli file" cancella
-  solo la copia di Infinite Mirror.
-  Il motore DLSS 5 non è ancora attivo: la funzione NGX di DLSS 5 non ha un'interfaccia pubblica
-  (NVIDIA non l'ha documentata nel suo SDK). Il file resta pronto per quando lo sarà.
+                       Il movimento lo calcola il motore dedicato della scheda video (flusso ottico);
+                       se la scheda non ce l'ha si usa AMD FSR 3. Si attiva da sola solo quando lo schermo
+                       va almeno a 1,7 volte gli FPS del video (altrimenti resta in pausa e il registro lo
+                       spiega). Aggiunge circa un fotogramma reale di ritardo (≈33 ms a 30 FPS, ≈17 ms a 60).
+                       Su una grafica integrata a schermo intero può non tenere il passo e perdere
+                       fotogrammi reali: il registro lo segnala. I file amd_fidelityfx_*.dll devono
+                       restare accanto a uxplay.exe.
+    DLSS 5 (F6)      – sperimentale. Ricrea luce e materiali con l'IA. Infinite Mirror non include file NVIDIA:
+                       con il pulsante "DLSS 5…" ognuno sceglie il proprio nvngx_dlssnr.dll, che viene copiato
+                       in %LOCALAPPDATA%\InfiniteMirror\dlss. La finestra mostra scheda video, versione e firma.
+                       "Prova" elabora un'immagine e dice se il file funziona sulla tua scheda e quanto è veloce.
+                       Se il file non è firmato da NVIDIA (modificato) il programma chiede conferma una volta:
+                       un file così esegue codice sul tuo PC, usalo solo se ti fidi di chi te l'ha dato.
+                       Se blocca il ricevitore, DLSS 5 si spegne da solo e il ricevitore riparte.
+                       Se è troppo lento per gli FPS del video lavora a una risoluzione più bassa.
+                       Intensità: neuralIntensity=0..200 in settings.ini (100 = normale).
+  Con la frame generation attiva la riga FPS mostra "reali → mostrati", per esempio "30 → 60 (generati)".
+  F3, F4 e F6 funzionano anche mentre guardi: per qualche secondo compare lo stato in sovrimpressione.
 - Latenza:
     Ultra        – ogni fotogramma va a schermo appena decodificato; se lo schermo è più lento tiene
                    solo il più recente (mai ritardo accumulato). Priorità alta, audio WASAPI a bassa
@@ -72,8 +69,10 @@ FINESTRA VIDEO E SCORCIATOIE (con la finestra video in primo piano)
           Adatta  = immagine intera con bande nere
           Riempi  = riempie la finestra tagliando i bordi
           Stira   = riempie deformando
-    F3  – upscaling AMD FSR 1 sì/no        F4 – frame generation FSR 3 sì/no
+    F3  – upscaling sì/no      F4 – frame generation sì/no      F6 – DLSS 5 sì/no
           (con "GPU Direct3D 12" e HDR spento)
+    F5  – mouse e tastiera al telefono / al PC (Android e iPhone)
+  Quando la tastiera è del telefono, Esc va al telefono: per uscire dallo schermo intero usa F11.
   Adattamento, statistiche e schermo intero si cambiano anche dall'app mentre il ricevitore è acceso.
   In modalità Ultra lo schermo intero riduce ancora un po' il ritardo.
 
@@ -88,6 +87,36 @@ MODALITÀ DIRETTA (HOTSPOT DEL PC)
   L'iPhone resta su Internet attraverso la connessione del PC. Serve una scheda Wi-Fi nel PC.
 - Bitrate: in AirPlay lo decide l'iPhone, il ricevitore non può imporlo. Il pannello "Stato" mostra
   quello reale. Si influenza con risoluzione, FPS e qualità del Wi-Fi (meglio 5 GHz).
+
+ANDROID E SAMSUNG DEX
+  1. Una volta sola sul telefono: Impostazioni → Informazioni sul telefono → Informazioni software →
+     tocca 7 volte "Numero build". Compare la voce Opzioni sviluppatore.
+  2. Nell'app: Sorgente → "Android / Samsung DeX", poi "Telefoni…".
+     Con il cavo: attiva Debug USB, collega il telefono e tocca Consenti.
+     Senza cavo: Debug wireless → Accoppia dispositivo con codice di accoppiamento, scrivi nell'app il codice di
+     6 cifre e premi "Abbina". Si fa una volta sola; poi basta che il Debug wireless sia acceso (Android lo spegne
+     quando cambi rete Wi-Fi). Telefono e PC devono essere sulla stessa rete.
+  3. "Cosa mostrare":
+     Lo schermo del telefono – specchio, con l'audio (Android 11 o successivo).
+     Desktop wireless (DeX)  – un secondo schermo solo per il PC: il telefono resta libero. Il desktop completo
+                               richiede Android 17; da Android 10 a 16 si apre un secondo schermo con le app.
+                               Con One UI 7 o precedenti il DeX senza fili passa dallo "Schermo wireless" di Windows
+                               (Miracast), avviato dal telefono.
+  4. Premi "Avvia (Android)".
+  - Con lo schermo fermo Android non invia niente: 0 FPS è normale.
+  - Le app protette (film in streaming, alcune banche) restano nere: lo decide il telefono.
+  - Sul telefono non viene installato niente: il server di scrcpy sparisce alla chiusura.
+  - Il Debug wireless permette a un PC abbinato di comandare il telefono: spegnilo quando non ti serve e togli gli
+    abbinamenti che non riconosci da Debug wireless → Dispositivi accoppiati.
+
+MOUSE E TASTIERA DEL PC SUL TELEFONO (F5)
+  Android – attivi appena il telefono è collegato, senza altro da fare. Nello specchio: tasto destro = Indietro,
+            rotella premuta = Home. Nel desktop i tasti sono quelli di un PC. Gli appunti sono condivisi.
+  iPhone  – il PC si presenta come tastiera e mouse Bluetooth. Sull'iPhone: Impostazioni → Bluetooth → nome del PC →
+            Abbina; per vedere il puntatore: Accessibilità → Tocco → AssistiveTouch. Poi clicca nella finestra video
+            per dare il mouse all'iPhone e premi Ctrl+Alt per riprenderlo. Ctrl vale Cmd (Ctrl+C copia).
+            Serve un adattatore Bluetooth che possa fare da periferica: se non può, il registro lo dice.
+            Funzione nuova, non ancora provata con un iPhone vero.
 
 NINTENDO SWITCH (CONSOLE CON ATMOSPHÈRE)
   Serve una Switch con firmware modificato Atmosphère e, sulla console, il modulo
@@ -122,5 +151,7 @@ scritto da zero; Switch Frame Tap e NXBeam non sono inclusi e vanno installati s
 AMD FidelityFX FSR 1 e FSR 3 Frame Generation: © Advanced Micro Devices, licenza MIT
 (LICENSE-AMD-FSR1-MIT.txt, LICENSE-AMD-FidelityFX-MIT.txt); i file amd_fidelityfx_*.dll sono quelli
 firmati da AMD, non modificati.
-"AirPlay" è un marchio di Apple Inc., "Nintendo Switch" di Nintendo; questo programma non è affiliato
-né ad Apple né a Nintendo.
+Android: server di scrcpy 5.2 e adb, © Genymobile, Romain Vimont e The Android Open Source Project, licenza Apache 2.0
+(LICENSE-scrcpy-Apache2.txt), non modificati. DLSS 5: nessun file NVIDIA incluso; grazie a video2dlssnr (MIT).
+"AirPlay" è un marchio di Apple Inc., "Nintendo Switch" di Nintendo, "Samsung DeX" di Samsung, "RTX" e "DLSS" di
+NVIDIA, "Android" di Google; questo programma non è affiliato a nessuno di loro.

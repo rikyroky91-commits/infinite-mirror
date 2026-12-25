@@ -73,7 +73,13 @@
 #include "renderers/video_renderer.h"
 #include "renderers/audio_renderer.h"
 #include "renderers/mux_renderer.h"
+#include "renderers/im_input.h"
 #include "renderers/nx_source.h"
+#include "renderers/im_presenter.h"
+#include "renderers/ble_hid.h"
+#ifdef _WIN32
+#include "renderers/android_source.h"
+#endif
 #ifdef DBUS
 #include <dbus/dbus.h>
 #endif
@@ -134,6 +140,7 @@ static bool show_client_FPS_data = false;
 static bool gui_stats = false;       /* -stats : print "@@" machine-readable reports for the GUI */
 static bool gui_low_latency = false; /* -lowlat : leaky 2-frame video queue */
 static unsigned int gui_audio_jitter_ms = 0; /* -ajitter : audio jitter buffer when -vsync no */
+static std::string android_target = ""; /* -android : an Android phone (scrcpy) instead of AirPlay */
 static std::string nx_target = "";   /* -nx : play a Nintendo Switch (Switch Frame Tap) instead of AirPlay */
 extern "C" void raop_buffer_take_stats(unsigned int *concealed, unsigned int *reordered, unsigned int *too_late);
 extern "C" unsigned int raop_rtp_take_nodata(void);
@@ -1938,6 +1945,20 @@ static void parse_arguments (int argc, char *argv[]) {
             /* Infinite Mirror: Nintendo Switch source. auto | auto:<last ip> | <ip>[:port] */
             if (!option_has_value(i, argc, arg, argv[i+1])) exit(1);
             nx_target = argv[++i];
+#ifdef _WIN32
+        } else if (arg == "-android") {
+            /* Infinite Mirror: Android source, see android_parse_options() */
+            if (!option_has_value(i, argc, arg, argv[i+1])) exit(1);
+            android_target = argv[++i];
+#endif
+#ifdef HAVE_IM_PRESENTER
+        } else if (arg == "-nrtest") {
+            /* Infinite Mirror: tries the DLSS 5 file named by IM_DLSSNR_RUNTIME, then exits */
+            const wchar_t *runtime = _wgetenv(L"IM_DLSSNR_RUNTIME");
+            int result = im_dlssnr_selftest(runtime ? runtime : L"");
+            fflush(stdout);
+            _exit(result);    /* the runtime may have left threads behind: do not run its clean-up */
+#endif
         } else if (arg == "-lowlat") {
             gui_low_latency = true;
         } else if (arg == "-ajitter") {
@@ -2905,8 +2926,8 @@ extern "C" void audio_process (void *cls, raop_ntp_t *ntp, audio_decode_struct *
 }
 
 static void request_gui_quit () {
-    if (!nx_target.empty()) {
-        nx_source_quit();
+    if (!nx_target.empty() || !android_target.empty()) {
+        im_live_quit();
     } else {
 #ifdef _WIN32
         if (gmainloop) g_idle_add(handle_signal, NULL);
@@ -2916,9 +2937,66 @@ static void request_gui_quit () {
     }
 }
 
+/* Infinite Mirror: Nintendo Switch or Android source. No AirPlay server and no DNS-SD: the device's video goes to
+ * the same video renderer (decoder, low-latency queue, statistics, window). Never returns. */
+static void run_live_source () {
+    im_live_options_t live;
+    live.audiosink = use_audio ? audiosink.c_str() : NULL;
+    live.video_sync = video_sync;
+    live.audio_delay_ns = audio_delay_aac;
+    live.jitter_ms = gui_audio_jitter_ms ? gui_audio_jitter_ms : 40;
+    live.h265 = false;
+    live.stats = gui_stats;
+#ifdef _WIN32
+    android_options_t android;
+    if (!android_target.empty()) {
+        char why[128] = "";
+        if (!android_parse_options(android_target.c_str(), &android, why, sizeof(why))) {
+            LOGE("invalid -android option: %s", why);
+            exit(1);
+        }
+        live.h265 = android.h265;
+    }
+#endif
+    int consecutive_errors = 0;
+    while (true) {
+        gint64 t0 = g_get_monotonic_time();
+        video_renderer_init(render_logger, server_name.c_str(), videoflip, video_parser.c_str(), "",
+                            video_decoder.c_str(), video_converter.c_str(), videosink.c_str(),
+                            videosink_options.c_str(), fullscreen, video_sync, live.h265, false,
+                            playbin_version, NULL);
+        video_renderer_start();
+#ifdef _WIN32
+        if (!android_target.empty()) android_source_run(render_logger, &android, &live);
+        else
+#endif
+        nx_source_run(render_logger, nx_target.c_str(), &live);
+        bool closed = video_renderer_window_was_closed();
+        video_renderer_destroy();
+        if (closed || im_live_quit_requested()) break;
+        if (g_get_monotonic_time() - t0 < 5000000) {
+            if (++consecutive_errors >= 5) {
+                LOGE("the video pipeline does not start after %d attempts, giving up", consecutive_errors);
+                logger_destroy(render_logger);
+                exit(1);
+            }
+            g_usleep(1000000);
+        } else {
+            consecutive_errors = 0;
+        }
+        LOGI("video pipeline stopped: restarting the source");
+    }
+    logger_destroy(render_logger);
+    exit(0);
+}
+
 /* Infinite Mirror GUI: commands arrive on stdin, one per line.
  *   prop <name> <value>   set a property of the video sink(s), e.g. "prop force-aspect-ratio false",
  *                         "prop scale-x 1.4", "prop fullscreen toggle"
+ *   aspect <keep> <x> <y> all at once: keep the proportions or not, scale factors
+ *   key                   ask the Switch / Android phone for a keyframe
+ *   input on|off          mouse and keyboard on the video window control the device
+ *   hid on|off            be a Bluetooth keyboard and mouse for the iPhone, which AirPlay cannot control
  *   quit                  shut down the receiver cleanly                                          */
 static void *gui_command_thread (void *arg) {
     char line[512];
@@ -2929,8 +3007,16 @@ static void *gui_command_thread (void *arg) {
         if (!strcmp(line, "quit")) {
             request_gui_quit();
             return NULL;
-        } else if (!strcmp(line, "nx key")) {
-            nx_source_request_keyframe();
+        } else if (!strcmp(line, "key")) {
+            im_live_request_keyframe();
+        } else if (!strcmp(line, "input on") || !strcmp(line, "input off")) {
+            im_input_enable(!strcmp(line, "input on"));
+#ifdef HAVE_BLE_HID
+        } else if (!strcmp(line, "hid on")) {
+            ble_hid_start();
+        } else if (!strcmp(line, "hid off")) {
+            ble_hid_stop();
+#endif
         } else if (sscanf(line, "aspect %d %lf %lf", &keep, &sx, &sy) == 3) {
             video_renderer_gui_set_aspect(keep ? TRUE : FALSE, sx, sy);
         } else if (strncmp(line, "prop ", 5) == 0) {
@@ -3851,44 +3937,8 @@ int main (int argc, char *argv[]) {
     logger_set_callback(render_logger, log_callback, NULL);
     logger_set_level(render_logger, log_level);
 
-    if (!nx_target.empty()) {
-        /* Infinite Mirror: Nintendo Switch source. No AirPlay server and no DNS-SD: the console's
-         * H.264 goes to the same video renderer (decoder, low-latency queue, statistics, window). */
-        nx_options_t nxo;
-        nxo.target = nx_target.c_str();
-        nxo.audiosink = use_audio ? audiosink.c_str() : NULL;
-        nxo.video_sync = video_sync;
-        nxo.audio_delay_ns = audio_delay_aac;
-        nxo.jitter_ms = gui_audio_jitter_ms ? gui_audio_jitter_ms : 40;
-        nxo.stats = gui_stats;
-        int consecutive_errors = 0;
-        while (true) {
-            gint64 t0 = g_get_monotonic_time();
-            video_renderer_init(render_logger, server_name.c_str(), videoflip, video_parser.c_str(), "",
-                                video_decoder.c_str(), video_converter.c_str(), videosink.c_str(),
-                                videosink_options.c_str(), fullscreen, video_sync, false, false,
-                                playbin_version, NULL);
-            video_renderer_start();
-            nx_source_run(render_logger, &nxo);
-            bool closed = video_renderer_window_was_closed();
-            video_renderer_destroy();
-            if (closed || nx_source_quit_requested()) break;
-            if (g_get_monotonic_time() - t0 < 5000000) {
-                consecutive_errors++;
-                if (consecutive_errors >= 5) {
-                    LOGE("Nintendo Switch: la pipeline video non parte dopo %d tentativi consecutivi, uscita",
-                         consecutive_errors);
-                    logger_destroy(render_logger);
-                    exit(1);
-                }
-                g_usleep(1000000);
-            } else {
-                consecutive_errors = 0;
-            }
-            LOGI("video pipeline stopped: restarting the Nintendo Switch source");
-        }
-        logger_destroy(render_logger);
-        exit(0);
+    if (!nx_target.empty() || !android_target.empty()) {
+        run_live_source();
     }
 
     if (use_audio) {
@@ -4033,6 +4083,9 @@ int main (int argc, char *argv[]) {
 }
  
 static void cleanup() {
+#ifdef HAVE_BLE_HID
+    ble_hid_stop();
+#endif
     if (use_audio) {
         audio_renderer_destroy();
     }

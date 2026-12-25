@@ -22,3 +22,6 @@ switch-sd/
 
 # AMD FSR DLLs (downloaded by UxPlay/third_party/fidelityfx/fetch.sh)
 UxPlay/third_party/fidelityfx/bin/
+
+# adb and the scrcpy server (downloaded by UxPlay/third_party/scrcpy/fetch.sh)
+UxPlay/third_party/scrcpy/bin/
