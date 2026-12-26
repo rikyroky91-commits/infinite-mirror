@@ -1,24 +1,27 @@
-// Infinite Mirror - DLSS 5 configurator.
-// Each user brings their own NVIDIA DLSS 5 Neural Rendering runtime (nvngx_dlssnr.dll): this window lets
-// them pick it, copies it to %LOCALAPPDATA%\InfiniteMirror\dlss and shows what it is (version, signature)
-// and what the graphics card can do. Nothing from NVIDIA is shipped with Infinite Mirror.
-// Included once by main.cpp, after its helpers (hInst, hMain, hFont, S, Widen, dataDir, AppendLog).
-#pragma once
+// Infinite Mirror - DLSS 5.
+// Each user brings their own NVIDIA DLSS 5 Neural Rendering runtime (nvngx_dlssnr.dll): this window lets them pick
+// it, copies it to %LOCALAPPDATA%\InfiniteMirror\dlss, shows what it is (version, signature) and tries it.
+// Nothing from NVIDIA is shipped with Infinite Mirror. The engine is in the receiver (renderers/im_dlssnr.cpp).
+#include "app.h"
 #include <dxgi.h>
 #include <commdlg.h>
+#include <shellapi.h>
 #include <wintrust.h>
 #include <softpub.h>
 #include <wincrypt.h>
+#include <cstdio>
 
 namespace dlss {
 
 static const wchar_t *kFileName = L"nvngx_dlssnr.dll";
-enum { ID_GPU = 2001, ID_FILE, ID_VERSION, ID_SIGN, ID_ENGINE, ID_PICK, ID_FOLDER, ID_REMOVE, ID_CLOSE, ID_INTRO };
+enum { ID_GPU = 2001, ID_FILE, ID_VERSION, ID_SIGN, ID_RESULT, ID_PICK, ID_TEST, ID_FOLDER, ID_REMOVE, ID_CLOSE };
+static const int kW = 620, kH = 372;
 
 static HWND hDlg = nullptr;
+static bool testing = false;
 
 static std::wstring Folder() { return dataDir + L"\\dlss"; }
-static std::wstring InstalledPath() { return Folder() + L"\\" + kFileName; }
+std::wstring InstalledPath() { return Folder() + L"\\" + kFileName; }
 
 // ---------------------------------------------------------------- graphics card
 struct GpuInfo {
@@ -69,10 +72,10 @@ static std::wstring DescribeGpu(const GpuInfo &g) {
     if (g.name.empty()) return L"Nessuna scheda video trovata";
     if (!g.nvidia) return g.name + L" — DLSS funziona solo su schede NVIDIA RTX";
     switch (g.rtx) {
-    case 50: return g.name + L" — RTX 50 (Blackwell): supportata dal file ufficiale";
-    case 40: return g.name + L" — RTX 40 (Ada): serve un file modificato (segnalata funzionante)";
-    case 30: return g.name + L" — RTX 30 (Ampere): serve un file modificato (non verificata)";
-    case 20: return g.name + L" — RTX 20 (Turing): segnalata non funzionante";
+    case 50: return g.name + L" — RTX 50 (Blackwell): supportata dal file originale di NVIDIA";
+    case 40: return g.name + L" — RTX 40 (Ada): NVIDIA l'ha promessa ma non ancora attivata: serve un file modificato";
+    case 30: return g.name + L" — RTX 30 (Ampere): non prevista da NVIDIA, serve un file modificato";
+    case 20: return g.name + L" — RTX 20 (Turing): non prevista da NVIDIA, i file modificati noti non la supportano";
     default: return g.name + L" — senza RTX (niente Tensor Core): DLSS non è possibile";
     }
 }
@@ -155,14 +158,89 @@ static std::wstring DescribeSignature(const std::wstring &path, bool *byNvidia) 
     return L"firma non valida: il file è stato modificato";
 }
 
+// ---------------------------------------------------------------- may it run?
+// SHA-256, hexadecimal; "" if the file cannot be read
+static std::wstring Hash(const std::wstring &path) {
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return L"";
+    HCRYPTPROV prov = 0;
+    HCRYPTHASH hash = 0;
+    std::wstring hex;
+    if (CryptAcquireContextW(&prov, nullptr, nullptr, PROV_RSA_AES, CRYPT_VERIFYCONTEXT) && CryptCreateHash(prov, CALG_SHA_256, 0, 0, &hash)) {
+        std::vector<BYTE> buf(1 << 20);
+        DWORD n = 0;
+        bool ok = true;
+        while ((ok = ReadFile(f, buf.data(), (DWORD)buf.size(), &n, nullptr)) && n) CryptHashData(hash, buf.data(), n, 0);
+        BYTE h[32];
+        DWORD len = sizeof h;
+        if (ok && CryptGetHashParam(hash, HP_HASHVAL, h, &len, 0))
+            for (BYTE b : h) { wchar_t t[3]; swprintf(t, 3, L"%02x", b); hex += t; }
+    }
+    if (hash) CryptDestroyHash(hash);
+    if (prov) CryptReleaseContext(prov, 0);
+    CloseHandle(f);
+    return hex;
+}
+
+struct Identity { std::wstring hash; bool byNvidia = false; };
+
+// reading 100 MB takes a moment: done again only when the file has changed
+static const Identity &Identify() {
+    static Identity id;
+    static WIN32_FILE_ATTRIBUTE_DATA seen = {};
+    WIN32_FILE_ATTRIBUTE_DATA now = {};
+    if (!GetFileAttributesExW(InstalledPath().c_str(), GetFileExInfoStandard, &now)) {
+        id = Identity();
+        seen = {};
+    } else if (memcmp(&now.ftLastWriteTime, &seen.ftLastWriteTime, sizeof(FILETIME)) || now.nFileSizeLow != seen.nFileSizeLow) {
+        seen = now;
+        DescribeSignature(InstalledPath(), &id.byNvidia);
+        id.hash = Hash(InstalledPath());
+    }
+    return id;
+}
+
+bool Allowed(HWND owner, bool ask) {
+    if (!FileExists(InstalledPath())) return false;
+    const Identity &id = Identify();
+    if (id.byNvidia) return true;
+    if (id.hash.empty()) return false;
+    if (g.neuralTrusted == id.hash) return true;
+    if (!ask || MessageBoxW(owner,
+            L"Il file DLSS 5 scelto non ha una firma valida di NVIDIA: è stato modificato, oppure non è ufficiale.\n\n"
+            L"Un file così esegue codice sul tuo PC con i tuoi permessi, come qualsiasi programma scaricato, e Infinite Mirror "
+            L"non può controllare cosa fa. Usalo solo se ti fidi di chi te l'ha dato.\n\n"
+            L"Usare questo file? (Non te lo chiederò più, a meno che il file cambi.)",
+            L"DLSS 5", MB_ICONWARNING | MB_YESNO | MB_DEFBUTTON2) != IDYES) return false;
+    g.neuralTrusted = id.hash;
+    SaveSettings();
+    return true;
+}
+
+std::wstring Explain(const std::string &step, const std::string &code, const std::string &why) {
+    if (why.find("crashed") != std::string::npos)
+        return L"il file scelto si è bloccato e DLSS 5 è stato spento (il video continua): probabilmente è fatto per altre schede video";
+    std::wstring s = step == "file" ? L"nessun file scelto (pulsante DLSS 5…)"
+                   : step == "driver" ? L"il driver NVIDIA non ha dato quello che serve: aggiornalo"
+                   : step == "bridge" ? L"manca nvngx.dll_dlssnr.dll accanto a uxplay.exe: riscarica la cartella completa del programma"
+                   : step == "load" ? L"il file scelto non si è avviato su questa scheda video"
+                   : step == "create" || step == "build" ? L"il file si è avviato, ma non ha creato il modello"
+                   : step == "evaluate" ? L"il modello è partito, ma non ha elaborato l'immagine"
+                   : step == "textures" || step == "queue" ? L"memoria della scheda video insufficiente"
+                   : L"non riuscito";
+    std::wstring detail = Widen(why);
+    if (code != "0" && !code.empty()) detail += (detail.empty() ? L"" : L", ") + Widen(code);
+    return s + (detail.empty() ? L"" : L" [" + detail + L"]");
+}
+
 // ---------------------------------------------------------------- window
-static void Set(int id, const std::wstring &t) { SetWindowTextW(GetDlgItem(hDlg, id), t.c_str()); }
+static void Set(int id, const std::wstring &t) { SetDlgItemTextW(hDlg, id, t.c_str()); }
 
 static void Refresh() {
     if (!hDlg) return;
     Set(ID_GPU, DescribeGpu(DetectGpu()));
     std::wstring p = InstalledPath();
-    bool present = GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES;
+    bool present = FileExists(p);
     if (!present) {
         Set(ID_FILE, L"nessun file scelto");
         Set(ID_VERSION, L"—");
@@ -179,7 +257,9 @@ static void Refresh() {
         bool nv = false;
         Set(ID_SIGN, DescribeSignature(p, &nv));
     }
-    EnableWindow(GetDlgItem(hDlg, ID_REMOVE), present);
+    EnableWindow(GetDlgItem(hDlg, ID_REMOVE), present && !testing);
+    EnableWindow(GetDlgItem(hDlg, ID_TEST), present && !testing);
+    EnableWindow(GetDlgItem(hDlg, ID_PICK), !testing);
 }
 
 static void PickFile() {
@@ -207,11 +287,12 @@ static void PickFile() {
                           L"Usarlo comunque?", L"DLSS 5", MB_ICONQUESTION | MB_YESNO) != IDYES)
         return;
     CreateDirectoryW(Folder().c_str(), nullptr);
-    if (!CopyFileW(src.c_str(), InstalledPath().c_str(), FALSE)) {
+    if (_wcsicmp(src.c_str(), InstalledPath().c_str()) && !CopyFileW(src.c_str(), InstalledPath().c_str(), FALSE)) {
         MessageBoxW(hDlg, L"Non riesco a copiare il file nella cartella DLSS di Infinite Mirror.", L"DLSS 5", MB_ICONERROR);
         return;
     }
     AppendLog(L"[DLSS 5] file scelto: " + src + L" (copiato in " + Folder() + L")");
+    Set(ID_RESULT, L"File copiato. Premi \"Prova\" per vedere se funziona su questa scheda video.");
     Refresh();
 }
 
@@ -224,47 +305,90 @@ static void RemoveFile() {
     Refresh();
 }
 
-static HWND Ctl(const wchar_t *cls, const wchar_t *text, DWORD style, int x, int y, int w, int h, int id) {
-    HWND c = CreateWindowExW(0, cls, text, WS_CHILD | WS_VISIBLE | style, S(x), S(y), S(w), S(h), hDlg,
-                             (HMENU)(INT_PTR)id, hInst, nullptr);
-    SendMessageW(c, WM_SETFONT, (WPARAM)hFont, TRUE);
-    return c;
+// "uxplay.exe -nrtest": a picture through the model, in a process of its own (a bad file can only crash that one)
+static DWORD WINAPI TestThread(LPVOID param) {
+    int code = -1;
+    std::string *out = new std::string(RunProgram(Quote(exeDir + L"\\uxplay.exe") + L" -nrtest", 90000, &code));
+    *out += "\n@@CODE " + std::to_string(code);
+    if (!PostMessageW((HWND)param, WM_APP_TASK, 0, (LPARAM)out)) delete out;
+    return 0;
 }
 
-static const int kW = 560, kH = 376;
+static void Test() {
+    if (testing || !Allowed(hDlg, true)) return;
+    if (running) {
+        Set(ID_RESULT, L"Prima ferma il ricevitore: la prova usa tutta la scheda video.");
+        return;
+    }
+    testing = true;
+    Refresh();
+    Set(ID_RESULT, L"Prova in corso: la prima volta possono servire alcune decine di secondi…");
+    SetEnvironmentVariableW(L"IM_DLSSNR_RUNTIME", InstalledPath().c_str());
+    RunThread(TestThread, hDlg);
+}
+
+static void Tested(const std::string &out) {
+    testing = false;
+    Refresh();
+    double ms = 0, change = 0;
+    char size[32] = {0};
+    std::wstring text;
+    size_t ok = out.find("@@NRTEST ok "), failed = out.find("@@NR failed "), end = out.find("@@CODE ");
+    if (ok != std::string::npos && sscanf(out.c_str() + ok, "@@NRTEST ok %lf %31s %lf", &ms, size, &change) == 3) {
+        wchar_t b[400];
+        swprintf(b, 400, L"Funziona: %.1f ms per fotogramma a %ls. %ls", ms, Widen(size).c_str(),
+                 change < 0.5 ? L"Però l'immagine esce quasi identica: con questo file l'effetto potrebbe non vedersi."
+                 : ms < 8 ? L"Adatto anche a 60 FPS. Accendilo con la casella DLSS 5 o con F6 mentre guardi."
+                          : L"A 60 FPS verrà usato a una risoluzione più bassa, per non aggiungere ritardo. Si accende con F6.");
+        text = b;
+    } else if (failed != std::string::npos) {
+        std::string l = out.substr(failed + 12, out.find('\n', failed) - failed - 12);
+        while (!l.empty() && l.back() == '\r') l.pop_back();
+        size_t a = l.find('|'), b = a == std::string::npos ? a : l.find('|', a + 1);
+        text = L"Non funziona: " + (b == std::string::npos ? Widen(l) : Explain(l.substr(0, a), l.substr(a + 1, b - a - 1), l.substr(b + 1)));
+    } else {
+        int code = end == std::string::npos ? -1 : atoi(out.c_str() + end + 7);
+        wchar_t b[200];
+        swprintf(b, 200, code == -1 ? L"Non funziona: la prova non è finita entro 90 secondi."
+                                    : L"Non funziona: il file ha bloccato il programma di prova (codice 0x%08X).", (unsigned)code);
+        text = b;
+    }
+    Set(ID_RESULT, text);
+    AppendLog(L"[DLSS 5] prova: " + text);
+}
 
 static LRESULT CALLBACK Proc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_CREATE: {
         hDlg = hw;
-        Ctl(L"STATIC",
-            L"Infinite Mirror non include file NVIDIA: qui scegli il tuo nvngx_dlssnr.dll (DLSS 5 Neural Rendering). "
-            L"Viene copiato nella cartella DLSS di Infinite Mirror, solo per questo utente di Windows.",
-            SS_LEFT, 14, 12, kW - 28, 36, ID_INTRO);
-        const wchar_t *labels[] = { L"Scheda video", L"File", L"Versione", L"Firma", L"Motore" };
-        int ids[] = { ID_GPU, ID_FILE, ID_VERSION, ID_SIGN, ID_ENGINE };
-        int y = 58;
-        for (int i = 0; i < 5; i++) {
-            Ctl(L"STATIC", labels[i], SS_LEFT, 14, y, 90, 20, -1);
-            Ctl(L"STATIC", L"—", SS_LEFT | (ids[i] == ID_FILE ? SS_PATHELLIPSIS : 0), 108, y, kW - 122, i == 4 ? 92 : 36,
-                ids[i]);
+        testing = false;
+        auto text = [&](const wchar_t *t, int x, int y, int w, int h, int id, DWORD s = 0) { MakeIn(hw, L"STATIC", t, SS_LEFT | s, x, y, w, h, id); };
+        text(L"DLSS 5 ricrea luce e materiali di ogni fotogramma con l'IA. Infinite Mirror non include file NVIDIA: scegli qui il tuo "
+             L"nvngx_dlssnr.dll, che viene copiato nella cartella DLSS del programma.", 14, 12, kW - 28, 38, -1);
+        const struct { const wchar_t *name; int id; } rows[] = {
+            { L"Scheda video", ID_GPU }, { L"File", ID_FILE }, { L"Versione", ID_VERSION }, { L"Firma", ID_SIGN }, { L"Prova", ID_RESULT } };
+        int y = 60;
+        for (auto &r : rows) {
+            text(r.name, 14, y, 90, 20, -1);
+            text(L"—", 108, y, kW - 122, r.id == ID_RESULT ? 86 : 36, r.id, r.id == ID_FILE ? SS_PATHELLIPSIS : 0);
             y += 40;
         }
-        Set(ID_ENGINE,
-            L"Non ancora attivo. Il motore di DLSS 5 (funzione NGX 18) non ha un'interfaccia pubblica: "
-            L"NVIDIA non l'ha documentata nel suo SDK. Il file resta pronto qui e verrà usato appena "
-            L"l'interfaccia sarà disponibile. Nel frattempo, per migliorare l'immagine c'è l'upscaling FSR 1.");
-        int by = kH - 46;
-        Ctl(L"BUTTON", L"Scegli file…", BS_DEFPUSHBUTTON | WS_TABSTOP, 14, by, 130, 32, ID_PICK);
-        Ctl(L"BUTTON", L"Apri cartella", BS_PUSHBUTTON | WS_TABSTOP, 152, by, 120, 32, ID_FOLDER);
-        Ctl(L"BUTTON", L"Togli file", BS_PUSHBUTTON | WS_TABSTOP, 280, by, 110, 32, ID_REMOVE);
-        Ctl(L"BUTTON", L"Chiudi", BS_PUSHBUTTON | WS_TABSTOP, kW - 124, by, 110, 32, ID_CLOSE);
+        Set(ID_RESULT, L"Non ancora provato. \"Prova\" elabora un'immagine con il file scelto e dice se funziona e quanto è veloce.");
+        const struct { const wchar_t *name; int id, w; } buttons[] = {
+            { L"Scegli file…", ID_PICK, 110 }, { L"Prova", ID_TEST, 100 }, { L"Apri cartella", ID_FOLDER, 110 }, { L"Togli file", ID_REMOVE, 100 } };
+        int x = 14;
+        for (auto &b : buttons) {
+            MakeIn(hw, L"BUTTON", b.name, (b.id == ID_PICK ? BS_DEFPUSHBUTTON : BS_PUSHBUTTON) | WS_TABSTOP, x, kH - 44, b.w, 32, b.id);
+            x += b.w + 8;
+        }
+        MakeIn(hw, L"BUTTON", L"Chiudi", BS_PUSHBUTTON | WS_TABSTOP, kW - 124, kH - 44, 110, 32, ID_CLOSE);
         Refresh();
         return 0;
     }
     case WM_COMMAND:
         switch (LOWORD(wp)) {
         case ID_PICK: PickFile(); break;
+        case ID_TEST: Test(); break;
         case ID_FOLDER:
             CreateDirectoryW(Folder().c_str(), nullptr);
             ShellExecuteW(hw, L"open", Folder().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
@@ -273,53 +397,31 @@ static LRESULT CALLBACK Proc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
         case ID_CLOSE: case IDCANCEL: SendMessageW(hw, WM_CLOSE, 0, 0); break;
         }
         return 0;
+    case WM_APP_TASK: {
+        std::string *s = (std::string *)lp;
+        Tested(*s);
+        delete s;
+        return 0;
+    }
     case WM_ACTIVATE:
         if (LOWORD(wp) != WA_INACTIVE) Refresh();  // the user may have put the file in the folder by hand
         return 0;
-    case WM_CLOSE:
-        EnableWindow(hMain, TRUE);
-        DestroyWindow(hw);
-        SetForegroundWindow(hMain);
-        return 0;
-    case WM_DESTROY:
-        hDlg = nullptr;
-        return 0;
+    case WM_CLOSE: CloseDialog(hw); return 0;
+    case WM_DESTROY: hDlg = nullptr; return 0;
     }
     return DefWindowProcW(hw, msg, wp, lp);
 }
 
-static void Open() {
-    if (hDlg) { SetForegroundWindow(hDlg); return; }
-    static bool registered = false;
-    if (!registered) {
-        WNDCLASSEXW wc = { sizeof(wc) };
-        wc.lpfnWndProc = Proc;
-        wc.hInstance = hInst;
-        wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
-        wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
-        wc.lpszClassName = L"InfiniteMirrorDlss";
-        wc.hIcon = LoadIconW(hInst, MAKEINTRESOURCEW(1));
-        RegisterClassExW(&wc);
-        registered = true;
-    }
-    RECT rc = { 0, 0, S(kW), S(kH) }, mr;
-    DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
-    AdjustWindowRect(&rc, style, FALSE);
-    GetWindowRect(hMain, &mr);
-    int w = rc.right - rc.left, h = rc.bottom - rc.top;
-    HWND hw = CreateWindowExW(WS_EX_DLGMODALFRAME, L"InfiniteMirrorDlss", L"Configuratore DLSS 5", style | WS_VISIBLE,
-                    mr.left + (mr.right - mr.left - w) / 2, mr.top + (mr.bottom - mr.top - h) / 2, w, h,
-                    hMain, nullptr, hInst, nullptr);
-    if (hw) EnableWindow(hMain, FALSE);   // modal: back to the main window only through Chiudi
+void Open() {
+    if (hDlg) SetForegroundWindow(hDlg);
+    else OpenDialog(L"InfiniteMirrorDlss", Proc, L"DLSS 5", kW, kH);
 }
 
-// short summary for the main window's log at startup
-static std::wstring Summary() {
+std::wstring Summary() {
     std::wstring p = InstalledPath();
-    if (GetFileAttributesW(p.c_str()) == INVALID_FILE_ATTRIBUTES) return L"";
+    if (!FileExists(p)) return L"";
     std::wstring v = VersionString(p, nullptr);
-    return L"[DLSS 5] file presente" + (v.empty() ? L"" : L" (versione " + v + L")") +
-           L", motore non ancora attivo (vedi Configuratore DLSS 5)";
+    return L"[DLSS 5] file scelto" + (v.empty() ? L"" : L": versione " + v) + (g.neural ? L", acceso" : L", spento (F6 per accenderlo mentre guardi)");
 }
 
 }  // namespace dlss

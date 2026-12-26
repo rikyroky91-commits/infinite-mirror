@@ -1,0 +1,7 @@
+# The build scripts run in bash and the sources are compared with the original UxPlay: always LF,
+# also in clones made on Windows with core.autocrlf=true.
+* text=auto eol=lf
+*.png binary
+*.ico binary
+*.dll binary
+*.jar binary

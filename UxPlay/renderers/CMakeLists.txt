@@ -50,15 +50,28 @@ add_library( renderers
              audio_renderer.c
              video_renderer.c
              mux_renderer.c
+             h264_sps.c
+             unscale_math.c
+             hid_report.c
+             im_input.c
+             im_live.c
+             im_net.c
              nx_source.c )
+
+# Android source: scrcpy's server through adb.exe. Nintendo Switch on a USB cable: WinUSB
+if ( WIN32 )
+  target_sources( renderers PRIVATE adb_client.c scrcpy_proto.c android_source.c nx_usb.c )
+  target_link_libraries( renderers PUBLIC winusb setupapi cfgmgr32 ole32 )
+endif()
 
 target_link_libraries ( renderers PUBLIC airplay )
 
-# Infinite Mirror: own Direct3D 12 presenter (imd3d12sink) with AMD FSR 3 frame generation and FSR 1 upscaling
+# Infinite Mirror: own Direct3D 12 presenter (imd3d12sink) with DLSS 5, FSR 1 upscaling and FSR 3 frame generation
 if ( WIN32 )
   pkg_check_modules( GSTD3D12 gstreamer-d3d12-1.0>=1.26 )
   if ( GSTD3D12_FOUND )
-    target_sources( renderers PRIVATE im_presenter.cpp )
+    target_sources( renderers PRIVATE im_sink.cpp im_present.cpp im_window.cpp im_d3d12.cpp im_fsr1.cpp im_framegen.cpp im_motion.cpp
+                    im_rtxvsr.cpp im_sharpen.cpp im_unscale.cpp im_hdr.cpp im_dlssnr.cpp im_nrtest.cpp )
     # AMD FSR 1 (MIT): the shader sources are compiled at run time, so embed them as strings
     set( IM_FSR1_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../third_party/fsr1 )
     set_property( DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${IM_FSR1_DIR}/ffx_a.h ${IM_FSR1_DIR}/ffx_fsr1.h )
@@ -68,8 +81,9 @@ if ( WIN32 )
           "static const char kFfxA[] = R\"FFXSRC(${IM_FFX_A})FFXSRC\";\nstatic const char kFfxFsr1[] = R\"FFXSRC(${IM_FFX_FSR1})FFXSRC\";\n" )
     target_include_directories( renderers PRIVATE ${GSTD3D12_INCLUDE_DIRS} ${IM_FSR1_DIR} ${CMAKE_CURRENT_BINARY_DIR}
                                 ${CMAKE_CURRENT_SOURCE_DIR}/../third_party/fidelityfx/include )
-    target_link_libraries( renderers PUBLIC ${GSTD3D12_LINK_LIBRARIES} d3d12 dxgi d3dcompiler )
-    target_compile_definitions( renderers PRIVATE HAVE_IM_PRESENTER )
+    target_link_libraries( renderers PUBLIC ${GSTD3D12_LINK_LIBRARIES} d3d12 d3d11 dxgi d3dcompiler winmm )
+    target_compile_definitions( renderers PUBLIC HAVE_IM_PRESENTER )
+    set_target_properties( renderers PROPERTIES CXX_STANDARD 17 )
   endif()
 endif()
 
