@@ -56,6 +56,16 @@ inline int Qp(const std::string &ini) {
 // that at 720p; 6 steps of the quantiser halve or double it
 inline double Mbps(int qp, bool full_hd) { return (full_hd ? 80.0 : 40.0) * std::pow(2.0, (20 - qp) / 6.0); }
 
+// the quantiser it codes with now, coarser than the one above while the network does not keep up; 0 = its log does not say
+inline int QpNow(const std::vector<std::string> &log) {
+    int n = 0;
+    for (auto &l : log) {
+        size_t at = l.find("network rate control - QP ");
+        if (at != std::string::npos) sscanf(l.c_str() + at, "network rate control - QP %d now", &n);
+    }
+    return n;
+}
+
 // ---- why the console sends 720p, from its settings and from what its log says about the game
 enum Why { UNKNOWN,
            CAPPED,         // its settings do not allow more
@@ -88,6 +98,15 @@ inline Why Why720(const std::string &ini, const std::vector<std::string> &log, i
     if (w && w <= 1280 && h <= 720) return HANDHELD;
     if (!w && !Says(log, "pipelined")) return UNKNOWN;       // it does that only with pictures bigger than 720p
     return (w == 1920 && h == 1080) || Get(ini, "scale_to_1080") == "1" ? NO_MEMORY : DRAWS_LESS;
+}
+
+// 1080p that the console made of a smaller picture: it blurs, and is better undone. w, h: what the game shows, as far as
+// the log says; the video window checks it with the picture itself. false = the game draws 1080p, or nothing is known
+inline bool Enlarged(const std::string &ini, const std::vector<std::string> &log, int &w, int &h) {
+    w = h = 0;
+    if (Get(ini, "scale_to_1080") != "1" || (Says(log, "encoding ") && !Says(log, "the VIC scales the picture up"))) return false;
+    if (!SizeAfter(log, "the game presents ", w, h) && !SizeAfter(log, "game swapchain ", w, h)) w = 1600, h = 900;
+    return w >= 1024 && h >= 576 && w < 1920 && h < 1080;
 }
 
 }  // namespace nxcfg

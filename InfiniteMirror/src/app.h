@@ -164,6 +164,8 @@ struct Live {                                  // state of the running receiver,
     bool fgActive = false;
     int fgOut = 0;                             // frames shown per second while generating (0 = not measured)
     int seconds = 0;                           // since the first picture
+    double qp = 0;                             // Android: how coarsely the last second was coded; 0 = not known
+    int drawnW = 0, drawnH = 0;                // Switch: the game's own picture, while the console's enlargement is undone
     int fgSlowSeconds = 0;                     // seconds in a row with generation on and real frames being dropped
     ULONGLONG settling = 0;                    // an effect has just been switched: until then lost frames mean nothing
     bool neuralStarting = false;               // the DLSS 5 file is being loaded: if the receiver dies now, it was that
@@ -222,8 +224,9 @@ void NewSession();
 void OnGame();                                 // the console starts on another game
 std::wstring SizeText();                       // "1280 x 720  ·  il gioco disegna 1600 x 900"
 void EverySecond();
-void OnQp(double average);                     // "@@QP": how coarsely the pictures of the last second are coded
-std::wstring QpText();                         // "  ·  qualità alta (QP 22)", "" = unknown
+void OnUnscale(const std::string &rest);       // "@@UNSCALE": the console's enlargement is being undone, or was not one
+const wchar_t *QualityName(double qp);
+std::wstring QpText();                         // "  ·  qualità alta (QP 20)", "" = unknown
 void OnReport(const char *setting, const char *logLine);  // "@@NXINI", "@@NXLOG"; both null = the end
 }
 

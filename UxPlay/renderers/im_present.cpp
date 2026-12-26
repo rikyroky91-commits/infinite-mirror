@@ -121,6 +121,7 @@ bool Presenter::Init (GstD3D12Device *device, int video_w, int video_h, const Op
     gdev = (GstD3D12Device *) gst_object_ref(device);
     dev = gst_d3d12_device_get_device_handle(gdev);
     want = o;
+    unscaler.SetDrawn(o.drawn_w, o.drawn_h);
     static bool timer = timeBeginPeriod(1) == TIMERR_NOERROR;     /* see im_rtxvsr.h */
     (void) timer;
 
@@ -177,6 +178,7 @@ Presenter::~Presenter () {
         ReleaseSwapChain();
         src.Reset();
         upscaled.Reset();
+        unscaler.Destroy();
         rtx.Destroy();
         hdr.Destroy();
         for (int i = 0; i < kAllocators; i++) gst_clear_buffer(&held[i]);
@@ -325,11 +327,11 @@ void Presenter::ReportHdr (int how) {
 
 /* ------------------------------------------------------------------ textures */
 
-bool Presenter::EnsureSource (int w, int h, DXGI_FORMAT format) {
-    if (src && src_w == w && src_h == h && src_format == format) return true;
+bool Presenter::EnsureSource (int w, int h, DXGI_FORMAT format, bool writable) {
+    if (src && src_w == w && src_h == h && src_format == format && (src_writable || !writable)) return true;
     WaitIdle();
     nr_valid = false;
-    src = im_texture(dev, w, h, format, D3D12_RESOURCE_FLAG_NONE, IM_SHADER_READ);
+    src = im_texture(dev, w, h, format, writable ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : D3D12_RESOURCE_FLAG_NONE, IM_SHADER_READ);
     if (!src) {
         GST_ERROR("could not allocate the %dx%d frame texture", w, h);
         return false;
@@ -338,6 +340,8 @@ bool Presenter::EnsureSource (int w, int h, DXGI_FORMAT format) {
     src_w = w;
     src_h = h;
     src_format = format;
+    src_writable = writable;
+    up_reported = -1;
     fg.SceneCut();
     return true;
 }
@@ -380,22 +384,22 @@ Presenter::Upscaler Presenter::ChooseUpscaler (int w, int h) {
 }
 
 /* the decoder's texture is only borrowed: copy it, and keep its buffer until the copy has run */
-void Presenter::CopyFrame (GstD3D12Frame *frame) {
+void Presenter::CopyFrame (GstD3D12Frame *frame, ID3D12Resource *to, int w, int h) {
     for (int i = 0; i < GST_VIDEO_MAX_PLANES; i++) {
         if (frame->fence[i].fence) queue->Wait(frame->fence[i].fence, frame->fence[i].fence_value);
     }
-    im_barrier(list.Get(), src.Get(), IM_SHADER_READ, D3D12_RESOURCE_STATE_COPY_DEST);
+    im_barrier(list.Get(), to, IM_SHADER_READ, D3D12_RESOURCE_STATE_COPY_DEST);
     D3D12_TEXTURE_COPY_LOCATION dst = {}, from = {};
-    dst.pResource = src.Get();
+    dst.pResource = to;
     dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
     from.pResource = frame->data[0];
     from.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
     from.SubresourceIndex = frame->subresource_index[0];
     const D3D12_RECT &pr = frame->plane_rect[0];
-    D3D12_BOX box = { (UINT) pr.left, (UINT) pr.top, 0, (UINT) std::min<LONG>(pr.right, pr.left + src_w),
-                      (UINT) std::min<LONG>(pr.bottom, pr.top + src_h), 1 };
+    D3D12_BOX box = { (UINT) pr.left, (UINT) pr.top, 0, (UINT) std::min<LONG>(pr.right, pr.left + w),
+                      (UINT) std::min<LONG>(pr.bottom, pr.top + h), 1 };
     list->CopyTextureRegion(&dst, 0, 0, 0, &from, &box);
-    im_barrier(list.Get(), src.Get(), D3D12_RESOURCE_STATE_COPY_DEST, IM_SHADER_READ);
+    im_barrier(list.Get(), to, D3D12_RESOURCE_STATE_COPY_DEST, IM_SHADER_READ);
 }
 
 /* ------------------------------------------------------------------ drawing */
@@ -410,8 +414,16 @@ void Presenter::Render (GstD3D12Frame *frame) {
         if (w > 0 && h > 0 && (w != bb_w || h != bb_h)) Resize(w, h);
     }
     if (!frame && !src) return;
-    if (frame && !EnsureSource(GST_VIDEO_INFO_WIDTH(&frame->info), GST_VIDEO_INFO_HEIGHT(&frame->info),
-                               frame->data[0]->GetDesc().Format)) return;
+    int sent_w = 0, sent_h = 0;
+    bool undo = false;                                             /* the console's enlargement */
+    if (frame) {
+        const DXGI_FORMAT format = frame->data[0]->GetDesc().Format;
+        sent_w = GST_VIDEO_INFO_WIDTH(&frame->info);
+        sent_h = GST_VIDEO_INFO_HEIGHT(&frame->info);
+        if (unscaler.Stale(sent_w, sent_h)) WaitIdle();
+        undo = unscaler.Next(dev, sent_w, sent_h, format, fence->GetCompletedValue());
+        if (!EnsureSource(undo ? unscaler.Width() : sent_w, undo ? unscaler.Height() : sent_h, format, undo)) return;
+    }
 
     /* where the picture goes: fit (bars) or the whole window, then the GUI's scale (fill = zoom) */
     bool keep;
@@ -458,12 +470,19 @@ void Presenter::Render (GstD3D12Frame *frame) {
     UINT index = swap->GetCurrentBackBufferIndex();
     ID3D12Resource *target = back[index].Get();
     int a = allocator_index;
+    QueryPerformanceCounter(&clock_lap);
     if (!target || !im_wait_fence(fence.Get(), allocator_fence[a], fence_event, 1000)) return;
+    Lap(TIME_CARD);
     gst_clear_buffer(&held[a]);
     allocators[a]->Reset();
     list->Reset(allocators[a].Get(), pso.Get());
 
-    if (frame) CopyFrame(frame);
+    if (frame) {
+        ID3D12Resource *arrived = undo ? unscaler.Input() : src.Get();
+        CopyFrame(frame, arrived, sent_w, sent_h);
+        if (undo) unscaler.Run(list.Get(), src.Get());
+        unscaler.Check(list.Get(), arrived, fence_value + 1);
+    }
     if (!want.neural_rendering) nr_valid = false;
     else if (frame || !nr_valid) nr_valid = nr.Record(list.Get(), src.Get(), fence_value + 1);
     if (nr_valid && nr.Generation() != nr_generation) {
@@ -538,7 +557,37 @@ void Presenter::Render (GstD3D12Frame *frame) {
     allocator_fence[a] = fence_value;
     allocator_index = (a + 1) % kAllocators;
     if (frame) held[a] = gst_buffer_ref(frame->buffer);
+    Lap(TIME_DRAW);
     Present(frame != nullptr);
+    Lap(TIME_SCREEN);
+    if (frame) Account();
+}
+
+void Presenter::Lap (int what) {
+    static const double per_ms = [] { LARGE_INTEGER f; QueryPerformanceFrequency(&f); return (double) f.QuadPart / 1000; }();
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    spent[what] += (double) (now.QuadPart - clock_lap.QuadPart) / per_ms;
+    clock_lap = now;
+}
+
+/* what one picture costs, on average: the card still busy with an older one, drawing, handing over, room on the screen */
+void Presenter::Account () {
+    clock_frames++;
+    if (!clock_start.QuadPart) clock_start = clock_lap;
+    LARGE_INTEGER f;
+    QueryPerformanceFrequency(&f);
+    if (clock_lap.QuadPart - clock_start.QuadPart < f.QuadPart) return;
+    double all = 0;
+    for (double &ms : spent) all += ms /= clock_frames;
+    if (all > 30 && clock_told < 20) {
+        clock_told++;
+        im_report("@@SLOW %.0f ms: card %.0f draw %.0f present %.0f screen %.0f", all, spent[TIME_CARD], spent[TIME_DRAW],
+                  spent[TIME_PRESENT], spent[TIME_SCREEN]);
+    }
+    for (double &ms : spent) ms = 0;
+    clock_frames = 0;
+    clock_start = clock_lap;
 }
 
 bool Presenter::Submit () {
@@ -562,6 +611,7 @@ void Presenter::Present (bool new_frame) {
     }
     if (hr != S_OK) GST_WARNING("Present: 0x%08lx", (unsigned long) hr);
     fg.Presented(new_frame);
+    Lap(TIME_PRESENT);
     /* Wait here until the screen has room for the next picture, not at the start of the next Render(): there the
      * frame is already in hand and grows old while waiting, here the pipeline keeps replacing it with newer ones. */
     if (waitable) WaitForSingleObjectEx(waitable, 100, FALSE);
@@ -641,6 +691,13 @@ void Presenter::SetSharpness (float v) {
         want.sharpness = v;
     }
     window.Redraw();
+}
+
+void Presenter::SetDrawnSize (int w, int h) {
+    std::lock_guard<std::mutex> guard(render_lock);
+    if (closed) return;
+    WaitIdle();
+    unscaler.SetDrawn(w, h);                                       /* from the next picture on */
 }
 
 /* the GUI passes the file in the environment: a path cannot travel in a pipeline description */

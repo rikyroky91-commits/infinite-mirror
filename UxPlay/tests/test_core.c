@@ -6,12 +6,14 @@
  * of the License, or (at your option) any later version.
  */
 
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 #include "../renderers/h264_sps.h"
 #include "../renderers/hid_report.h"
 #include "../renderers/im_clock.h"
 #include "../renderers/scrcpy_proto.h"
+#include "../renderers/unscale_math.h"
 #ifdef _WIN32
 #include <glib.h>
 #include "../renderers/adb_client.h"
@@ -423,6 +425,63 @@ static void test_usb(void) {
 }
 #endif
 
+/* ---- undoing an enlargement */
+
+/* a picture of the game, one column: waves with some noise */
+static void draw(float *game, int n) {
+    unsigned r = 1;
+    for (int i = 0; i < n; i++) {
+        r = r * 1103515245u + 12345u;
+        game[i] = 120 + 60 * sinf((float) i * 0.7f) + 30 * sinf((float) i * 0.11f) + (float) (r >> 16 & 31);
+    }
+}
+
+/* what the console makes of it */
+static void enlarge(const float *game, int drawn, float *sent, int n, int kind) {
+    for (int k = 0; k < n; k++) {
+        double x = kind == UNSCALE_CENTRE ? (k + 0.5) * drawn / n - 0.5 : kind == UNSCALE_CORNER ? (double) k * drawn / n
+                                                                        : (double) k * (drawn - 1) / (n - 1);
+        x = x < 0 ? 0 : x > drawn - 1 ? drawn - 1 : x;
+        int i = (int) x < drawn - 1 ? (int) x : drawn - 2;
+        sent[k] = (float) (game[i] * (1 - (x - i)) + game[i + 1] * (x - i));
+    }
+}
+
+static void test_unscale(void) {
+    static float game[1600], sent[1920], rows[UNSCALE_KINDS][1600 * UNSCALE_ROW];
+    static const int sizes[][2] = { { 720, 1080 }, { 900, 1080 }, { 1280, 1920 }, { 1600, 1920 }, { 792, 1080 }, { 576, 1080 } };
+    for (size_t s = 0; s < sizeof sizes / sizeof sizes[0]; s++) {
+        const int drawn = sizes[s][0], n = sizes[s][1];
+        draw(game, drawn);
+        for (int k = 0; k < UNSCALE_KINDS; k++) unscale_rows(drawn, n, k, rows[k]);
+        for (int kind = 0; kind < UNSCALE_KINDS; kind++) {
+            enlarge(game, drawn, sent, n, kind);
+            double error = 0;
+            bool inside = true;
+            for (int i = 0; i < drawn; i++) {
+                const float *row = rows[kind] + i * UNSCALE_ROW;
+                float back = 0, sum = 0;
+                if (row[0] < 0 || row[0] + UNSCALE_TAPS > (float) n) { inside = false; continue; }
+                for (int t = 0; t < UNSCALE_TAPS; t++) back += row[1 + t] * sent[(int) row[0] + t], sum += row[1 + t];
+                error += (back - game[i]) * (back - game[i]);
+                if (fabsf(sum - 1) > 1e-4f) inside = false;
+            }
+            CHECK(inside);                                    /* every weight on a pixel that exists, the brightness kept */
+            CHECK(sqrt(error / drawn) < 3);                   /* of a swing of 180 */
+            float detail, own = unscale_misfit(sent, 1, n, drawn, kind, rows[kind], &detail);
+            CHECK(own < 0.01f * detail);
+            for (int other = 0; other < UNSCALE_KINDS; other++) {
+                if (other != kind) CHECK(unscale_misfit(sent, 1, n, drawn, other, rows[other], NULL) > own);
+            }
+        }
+        if (n == 1080) {                                       /* a picture that nobody enlarged */
+            draw(sent, n);
+            float detail, off = unscale_misfit(sent, 1, n, drawn, UNSCALE_CENTRE, rows[UNSCALE_CENTRE], &detail);
+            CHECK(off > 0.02f * detail);
+        }
+    }
+}
+
 int main(void) {
     test_scrcpy_messages();
     test_scrcpy_headers();
@@ -431,6 +490,7 @@ int main(void) {
     test_qp();
     test_clock();
     test_hid();
+    test_unscale();
 #ifdef _WIN32
     test_usb();
     test_adb();

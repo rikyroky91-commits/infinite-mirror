@@ -1,7 +1,8 @@
 // Infinite Mirror - picture quality of the Nintendo Switch. The console decides it: Switch Frame Tap codes H.264 with a
 // fixed quantiser (QP) instead of a bitrate, and makes it coarser by itself when the network does not keep up. No
-// message from the PC changes that; its settings file on the SD card does. Here: what it is doing now and why (from the
-// stream itself and from the report the module sends on request, 0.7.24 and later), and a window that writes the file.
+// message from the PC changes that; its settings file on the SD card does. Here: what it is doing now and why, from the
+// report the module sends on request (0.7.24 and later), and a window that writes the file. The stream itself does not tell
+// the quantiser: the headers of its pictures always say 24, and the encoder departs from it block by block.
 #include "app.h"
 #include "nx_config.h"
 #include <algorithm>
@@ -14,10 +15,10 @@ static enum { IDLE, WAITING, DONE } report;    // since the console connected
 static int askedAt;                            // live.seconds
 static bool silent;                            // it did not answer: an older module
 static std::wstring explained;                 // what was last said about 720p
-static int askAt = 5;                          // live.seconds: the console first settles on a size
-static double qpNow, qpBest;                   // average of the last second; the finest second so far; 0 = none yet
-static int coarse;                             // seconds in a row clearly coarser than the console's setting
-static bool said;                              // that it is
+static const int kSettle = 3;                  // seconds: the console first settles on a size
+static int askAt = kSettle;                    // live.seconds
+static int askedW, askedH;                     // the size of the video the report is about
+static int again;                              // times it was asked once more because the picture did not match
 static HWND dlg = nullptr;
 
 enum { ID_NOW = 1, ID_QP, ID_QP_TEXT, ID_CAP, ID_SCALE, ID_SD, ID_COPY, ID_RESULT, ID_CLOSE };
@@ -32,10 +33,9 @@ void Reset() {
     settings.clear();
     logLines.clear();
     report = IDLE;
-    silent = said = false;
-    askedAt = coarse = 0;
-    askAt = 5;
-    qpNow = qpBest = 0;
+    silent = false;
+    askedAt = askedW = askedH = again = 0;
+    askAt = kSettle;
 }
 
 static void Ask() {
@@ -53,8 +53,9 @@ void NewSession() {
 }
 
 void OnGame() {
-    if (report != WAITING) report = IDLE;
-    askAt = live.seconds + 5;
+    report = IDLE;
+    again = 0;
+    askAt = live.seconds + kSettle;
 }
 
 static bool Low() { return live.videoH > 0 && live.videoH <= 720; }
@@ -84,7 +85,9 @@ static std::wstring Why720() {
 // the same in a few words, next to the size
 std::wstring SizeText() {
     std::wstring size = Format(L"%d x %d", live.videoW, live.videoH);
-    if (!IsSwitch() || !Low() || report != DONE) return size;
+    if (!IsSwitch()) return size;
+    if (live.drawnW) return size + Format(L"  ·  il gioco disegna %d x %d", live.drawnW, live.drawnH);
+    if (!Low() || report != DONE) return size;
     int w, h;
     switch (nxcfg::Why720(settings, logLines, w, h)) {
     case nxcfg::CAPPED: return size + L"  ·  limite impostato sulla console";
@@ -95,56 +98,74 @@ std::wstring SizeText() {
     }
 }
 
+// what the video window found in the picture itself
+void OnUnscale(const std::string &rest) {
+    int w = 0, h = 0;
+    live.drawnW = live.drawnH = 0;
+    if (sscanf(rest.c_str(), "on %*dx%*d %dx%d", &w, &h) == 2) {
+        live.drawnW = w;
+        live.drawnH = h;
+        std::wstring text = Format(L"il gioco disegna a %dx%d e la console lo ingrandisce a 1080p, sfocandolo: qui l'immagine torna quella del gioco, "
+                                   L"e l'upscaling parte da lì.", w, h);
+        if (w <= 1280 && live.usb) text += L" È la misura della modalità portatile: se il gioco nel dock disegna di più, serve ReverseNX-RT su Docked "
+                                           L"per questo gioco (salva, poi chiudi e riapri il gioco).";
+        if (text != explained) AppendLog(L"[Switch] " + (explained = text));
+    } else if (!rest.compare(0, 8, "mismatch") && again < 3) {
+        again++;                               // the game changed size, perhaps: ask what it draws now
+        report = IDLE;
+        askAt = live.seconds + kSettle;
+    }
+    SetText(CTL_ST_RES, SizeText());
+}
+
 static void Refresh();
+
+// the answer is complete
+static void Conclude() {
+    report = DONE;
+    int w = 0, h = 0;
+    if (!Low() && OwnSink())
+        SendCmd(nxcfg::Enlarged(settings, logLines, w, h) ? "prop drawn-size " + std::to_string(w) + "x" + std::to_string(h) : "prop drawn-size 0x0");
+}
 
 // once a second while the console sends
 void EverySecond() {
-    const bool low = Low();
+    if (live.videoW != askedW || live.videoH != askedH) {      // another game, or docked and undocked
+        askedW = live.videoW;
+        askedH = live.videoH;
+        report = IDLE;
+        again = 0;
+        askAt = live.seconds + kSettle;
+        live.drawnW = live.drawnH = 0;
+        explained.clear();
+    }
     if (report == WAITING && live.seconds - askedAt >= 5) {
         report = DONE;
         silent = true;
     }
-    if (live.videoH > 720) {
-        explained.clear();                     // if it goes back to 720p, look again
-        if (report == DONE && !dlg) report = IDLE;
-    } else if (low && report == DONE && explained != Why720()) {
+    if (Low() && report == DONE && explained != Why720()) {
         explained = Why720();
         for (auto &l : logLines) AppendLog(L"[console] " + Widen(l));
         AppendLog(L"[Switch] video a 720p: " + explained);
     }
     SetText(CTL_ST_RES, SizeText());
-    if (report == IDLE && live.seconds >= askAt && (low || (settings.empty() && qpNow > 26))) Ask();
+    if (report == IDLE && live.videoH && live.seconds >= askAt) Ask();
     Refresh();
 }
 
-void OnQp(double average) {
-    qpNow = average;
-    if (!IsSwitch()) return;
-    if (live.seconds >= 2 && (qpBest <= 0 || average < qpBest)) qpBest = average;
-    // P pictures are coded 2 steps coarser than the setting
-    const double full = settings.empty() ? qpBest : nxcfg::Qp(settings) + 2;
-    if (full <= 0) return;
-    if (average > full + 3) coarse = std::max(coarse, 0) + 1;
-    else coarse = std::min(coarse, 0) - 1;
-    if (coarse == 3 && !said) {
-        said = true;
-        AppendLog(Format(L"[Switch] la console ha abbassato la qualità (QP %.0f invece di %.0f): la rete non porta via i dati abbastanza in fretta. "
-                         L"Con il cavo USB non succede; altrimenti aiutano un adattatore LAN nel dock e il Wi-Fi a 5 GHz vicino al router.", average, full));
-    } else if (coarse == -5 && said) {
-        said = false;
-        AppendLog(L"[Switch] la qualità è tornata piena.");
-    }
+static int Qp() {
+    return settings.empty() ? 0 : std::max(nxcfg::Qp(settings), nxcfg::QpNow(logLines));
 }
 
 std::wstring QpText() {
-    return qpNow > 0 ? Format(L"  ·  qualità %ls (QP %.0f)", QualityName(qpNow), qpNow) : L"";
+    return Qp() ? Format(L"  ·  qualità %ls (QP %d)", QualityName(Qp()), Qp()) : L"";
 }
 
 void OnReport(const char *setting, const char *logLine) {
     if (setting) settings += std::string(setting) + "\n";
     else if (logLine) logLines.push_back(logLine);
     else {
-        report = DONE;
+        Conclude();
         if (dlg && !settings.empty()) {
             SendDlgItemMessageW(dlg, ID_QP, TBM_SETPOS, TRUE, nxcfg::Qp(settings));
             CheckDlgButton(dlg, ID_CAP, nxcfg::Get(settings, "max_resolution") == "720" ? BST_CHECKED : BST_UNCHECKED);
@@ -184,6 +205,7 @@ static void Refresh() {
                           nxcfg::Get(settings, "scale_to_1080") == "1" ? L"acceso" : L"spento");
         else if (silent) now += L"La console non dice le sue impostazioni (serve Switch Frame Tap 0.7.24 o successivo). ";
         if (live.videoH <= 720 && report == DONE) now += L"\nPerché 720p: " + Why720();
+        else if (live.drawnW) now += Format(L"\nIl gioco disegna a %dx%d: l'ingrandimento della console viene annullato e lo rifà il PC, meglio.", live.drawnW, live.drawnH);
     }
     Update(ID_NOW, now);
     const int qp = ChosenQp();

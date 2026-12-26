@@ -1,9 +1,10 @@
 // Infinite Mirror - what the receiver says. Lines that start with "@@" are for this program, the rest goes to the log.
-//   all sources    @@STATS, @@QP <average> <worst>, @@SOURCE <caps>, @@DISPLAY <caps>, @@CLIENT <ok|denied>|<name>|<model>, @@DISCONNECTED,
+//   all sources    @@STATS, @@QP <average> <worst> (Android; what the Switch writes there is always 24), @@SOURCE <caps>, @@DISPLAY <caps>, @@CLIENT <ok|denied>|<name>|<model>, @@DISCONNECTED,
 //                  @@STATUS <n>|<title>|<detail> (why there is no picture; empty title = it is back), @@KEY DoubleClick
 //   Switch         @@NXSEARCH <what>, @@NXFOUND <ip>|usb, @@NXINI <setting>, @@NXLOG <line>, @@NXEND
 //   Android        @@ANDROID searching | serial=.. sdk=.. dex=0|1
-//   video window   @@UPSCALE, @@HDR on rtx|own <white> <peak>|off|unavailable screen|converter, @@FG, @@FGRATE, @@NR, @@INPUT captured|released
+//   video window   @@UPSCALE, @@UNSCALE on <sent> <drawn> ..|mismatch ..|off, @@SLOW <where the time goes>,
+//                  @@HDR on rtx|own <white> <peak>|off|unavailable screen|converter, @@FG, @@FGRATE, @@NR, @@INPUT captured|released
 //   iPhone input   @@HID waiting|connected|off|unavailable <why>
 #include "app.h"
 #include <cstdio>
@@ -104,7 +105,7 @@ static void OnStats(const std::string &line) {
            &kbps, &fps, codec, &gap, &dropped, &netmin, &netmax, &pc);
     const bool ultra = g.latency == LAT_ULTRA;
     const bool starting = ++live.seconds <= 2;  // the first pictures wait for window and decoder: normal
-    const std::wstring quality = nx::QpText();
+    const std::wstring quality = IsSwitch() ? nx::QpText() : live.qp > 0 ? Format(L"  ·  qualità %ls (QP %.0f)", nx::QualityName(live.qp), live.qp) : L"";
     SetText(CTL_ST_BITRATE, Format(L"%.1f Mbit/s", kbps / 1000.0) + quality);
     if (IsSwitch()) nx::EverySecond();
     // a still Android screen sends nothing at all: that is not a problem
@@ -383,7 +384,7 @@ void HandleLine(const std::string &line) {
         AppendLog(live.usb ? L"[Switch] collegata con il cavo USB" : L"[Switch] collegata a " + Widen(r));
         if (!live.usb && g.nxLast != Widen(r)) { g.nxLast = Widen(r); SaveSettings(); }  // tried first next time
     }
-    else if ((r = After(line, "@@QP "))) { nx::OnQp(atof(r)); LogRaw(line); }
+    else if ((r = After(line, "@@QP "))) { if (!IsSwitch()) { live.qp = atof(r); LogRaw(line); } }
     else if ((r = After(line, "@@NXINI "))) { nx::OnReport(r, nullptr); LogRaw(line); }
     else if ((r = After(line, "@@NXLOG "))) { nx::OnReport(nullptr, r); LogRaw(line); }
     else if (line == "@@NXEND") nx::OnReport(nullptr, nullptr);
@@ -391,6 +392,8 @@ void HandleLine(const std::string &line) {
     else if ((r = After(line, "@@FGRATE "))) { int in = 0; sscanf(r, "%d %d", &in, &live.fgOut); }
     else if ((r = After(line, "@@FG "))) OnFrameGen(r);
     else if ((r = After(line, "@@UPSCALE "))) OnUpscale(r);
+    else if ((r = After(line, "@@UNSCALE "))) { LogRaw(line); nx::OnUnscale(r); }
+    else if (After(line, "@@SLOW ")) LogRaw(line);
     else if ((r = After(line, "@@HDR "))) OnHdr(r);
     else if ((r = After(line, "@@NR "))) OnNeural(r);
     else if ((r = After(line, "@@HID "))) OnHid(r);

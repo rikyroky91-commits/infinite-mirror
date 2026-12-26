@@ -2,7 +2,8 @@
  * Infinite Mirror - Direct3D 12 video presenter: draws every decoded frame into the video window.
  *
  * Why it exists: GStreamer's d3d12videosink owns its swap chain, so nothing can be inserted between the decoded
- * frame and the screen. This one makes room for DLSS 5, upscaling, SDR to HDR and frame generation, in this order.
+ * frame and the screen. This one makes room for undoing the console's enlargement, DLSS 5, upscaling, SDR to HDR and
+ * frame generation, in this order.
  *
  * This program is free software; you can redistribute it and/or modify it under the terms of the
  * GNU General Public License as published by the Free Software Foundation; either version 3 of the
@@ -29,6 +30,7 @@
 #include "im_hdr.h"
 #include "im_rtxvsr.h"
 #include "im_sharpen.h"
+#include "im_unscale.h"
 #include "im_window.h"
 
 class Presenter : private VideoWindow::Owner {
@@ -40,6 +42,7 @@ public:
         bool show_at_once = false;             /* lowest latency: tearing allowed, no wait for the screen */
         float neural_intensity = 1.0f;
         float sharpness = 1.0f;                /* of the upscaled picture: 0 = none */
+        int drawn_w = 0, drawn_h = 0;          /* what the console enlarged before sending; 0 = nothing */
     };
 
     explicit Presenter (GstElement *sink) : sink(sink) {}
@@ -58,6 +61,7 @@ public:
     void SetFrameGeneration (bool on);
     void SetHdr (bool on);
     void SetSharpness (float v);
+    void SetDrawnSize (int w, int h);
     void SetNeuralRendering (bool on);
     void SetNeuralIntensity (float v);
     bool Closed () const { return closed; }
@@ -96,6 +100,7 @@ private:
     /* last frame, kept so the picture can be redrawn (resize, fit/fill) without a new frame */
     ComPtr<ID3D12Resource> src;
     int src_w = 0, src_h = 0;
+    bool src_writable = false;
     DXGI_FORMAT src_format = DXGI_FORMAT_UNKNOWN;
 
     ComPtr<IDXGISwapChain4> swap;
@@ -105,6 +110,7 @@ private:
     bool tearing = false;
     int bb_w = 0, bb_h = 0;
 
+    Unscaler unscaler;
     Fsr1 fsr1;
     Sharpener sharpener;                       /* after RTX; FSR 1 has its own */
     ComPtr<ID3D12Resource> upscaled;           /* as big as the picture is shown */
@@ -129,6 +135,14 @@ private:
     bool keep_aspect = true;
     float scale_x = 1.0f, scale_y = 1.0f;
 
+    /* where the time goes when pictures take too long: told once a second, a few times ("@@SLOW") */
+    enum { TIME_CARD, TIME_DRAW, TIME_PRESENT, TIME_SCREEN, TIME_COUNT };
+    double spent[TIME_COUNT] = {};             /* milliseconds, since the last account */
+    LARGE_INTEGER clock_lap = {}, clock_start = {};
+    int clock_frames = 0, clock_told = 0;
+    void Lap (int what);
+    void Account ();
+
     /* debugging: IM_PRESENTER_DUMP=<file.ppm> saves the 90th picture sent to the screen */
     int dump_frames = 0;
     ComPtr<ID3D12Resource> dump_buffer;
@@ -148,14 +162,14 @@ private:
     DXGI_FORMAT BackFormat () const { return hdr_on ? DXGI_FORMAT_R10G10B10A2_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM; }
     bool CreateDrawing ();
     void CreateUpscaling ();
-    bool EnsureSource (int w, int h, DXGI_FORMAT format);
+    bool EnsureSource (int w, int h, DXGI_FORMAT format, bool writable);
     bool EnsureUpscaled (int w, int h);
     Upscaler ChooseUpscaler (int w, int h);
     void ReportHdr (int how);
     void StartNeuralRendering ();
     void WaitIdle ();
     void Render (GstD3D12Frame *frame);
-    void CopyFrame (GstD3D12Frame *frame);
+    void CopyFrame (GstD3D12Frame *frame, ID3D12Resource *to, int w, int h);
     bool Submit ();
     void Present (bool new_frame);
     bool RecordDump (ID3D12Resource *target);

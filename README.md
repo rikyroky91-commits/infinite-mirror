@@ -78,9 +78,10 @@ Un video 1080p60 a 190 Mbit/s con RTX a 4K e frame generation insieme va a 59 �
 - Si riconnette da sola, segue i cambi di risoluzione (dock ↔ portatile) e chiede subito un fotogramma chiave per partire in circa un secondo.
 - Nel pannello Stato la riga **Switch** mostra il ritardo console→PC.
 - **Cavo USB o rete**: in *Automatico* prova prima il cavo, poi la rete. **Con il cavo la qualità resta sempre piena**, perché il modulo la abbassa da solo soltanto in rete. Serve un cavo da **USB-A a USB-C** e la console fuori dal dock; la prima volta l'app assegna alla Switch il driver WinUSB, già presente in Windows, dopo la tua conferma.
-- **Qualità vera, non solo bitrate**: l'app legge da ogni fotogramma quanto è compresso (**QP**, più basso è meglio) e lo mostra. Il modulo lavora a QP fisso e **lo alza da solo quando la rete non regge**: se succede, il registro lo dice.
+- **Qualità vera, non solo bitrate**: accanto al bitrate c'è il **QP** con cui la console comprime (più basso è meglio), letto dal suo rapporto a ogni gioco. Il modulo lavora a QP fisso e **lo alza da solo quando la rete non regge**; con il cavo resta quello impostato.
+- **Il 1080p finto torna nitido**: molti giochi disegnano a 1280x720 o 1600x900 e la console li ingrandisce a 1080p con un filtro semplice, che sfoca e lascia poco a RTX e FSR. L'app se ne accorge dal rapporto della console e dall'immagine stessa, **ricalcola quella disegnata dal gioco** e fa partire l'upscaling da lì. In una scena di prova portata a 4K, il dettaglio fine rispetto all'originale passa dal 32 al 54% (gioco a 720p) e dal 40 al 58% (900p). Un vero 1080p non viene toccato.
 - **Qualità e 1080p…**: il pulsante legge le impostazioni della console (Switch Frame Tap 0.7.24 o successivo), spiega **perché il video è a 720p** e scrive sulla scheda SD il QP scelto (da 10 a 40: è il "bitrate manuale"), il massimo di 1080p e `scale_to_1080`.
-- **1080p**: nel dock è automatico per i giochi che disegnano a 1080p. Quelli che si fermano prima (per esempio a 1600x900) arrivano a 720p finché non accendi *Scale other docked sizes up to 1080p* in Switch Frame Tap → Picture. In portatile serve [ReverseNX-RT](https://github.com/masagrator/ReverseNX-RT) su *Docked*, poi va riavviato il gioco.
+- **1080p**: nel dock è automatico per i giochi che disegnano a 1080p. Quelli che si fermano prima (per esempio a 1600x900) arrivano a 720p finché non accendi *Scale other docked sizes up to 1080p* in Switch Frame Tap → Picture: con Infinite Mirror conviene, perché l'ingrandimento viene annullato e resta il 900p intero. In portatile serve [ReverseNX-RT](https://github.com/masagrator/ReverseNX-RT) su *Docked*, poi va riavviato il gioco.
 
 ### 🖥️ Comodità
 - **F11** / doppio clic / Alt+Invio: schermo intero. **Esc**: esci.
@@ -110,7 +111,7 @@ I valori dipendono da iPhone, rete e PC: l'app li mostra per la tua configurazio
 - **Il collegamento peer-to-peer di Apple (AWDL) esiste solo sui dispositivi Apple.** La modalità diretta usa l'hotspot di Windows, che è l'equivalente più vicino.
 - **Switch: massimo 1080p, solo H.264 e SDR.** Lo decide il modulo sulla console, che non accetta dal PC né un altro codec né un altro bitrate: per questo la qualità si cambia nel suo file.
 - **Switch via USB: solo in portatile**, perché nel dock la porta è occupata; per il 1080p serve ReverseNX-RT. Il collegamento via cavo è provato su una console vera, a 720p e a 1080p.
-- **Nessun upscaling recupera un video troppo compresso.** Prima viene la qualità alla sorgente (QP basso, 1080p, rete buona), poi RTX o FSR. DLSS 5 su un video compresso può anche peggiorare.
+- **Nessun upscaling recupera un video troppo compresso, o dettagli che il gioco non disegna.** Prima viene la sorgente (QP basso, gioco in modalità dock, rete buona), poi RTX o FSR. DLSS 5 su un video compresso può anche peggiorare.
 - **La frame generation aggiunge ritardo**: circa un fotogramma reale (≈33 ms a 30 FPS). Rende il movimento più fluido, ma non più reattivo. I fotogrammi generati possono mostrare piccoli difetti nei movimenti rapidi.
 - **DLSS 5 è fatto per i giochi, non per i video**, e ufficialmente solo per le RTX 50. Su altre schede servono file modificati da altri: eseguono codice sul tuo PC e Infinite Mirror non può controllarli. Il motore è stato verificato con un file di prova, non con quelli che circolano in rete.
 - **DeX completo senza fili chiede Android 17.** Con One UI 7 o precedenti la strada è lo *Schermo wireless* di Windows (Miracast), con DeX avviato dal telefono.
@@ -154,7 +155,7 @@ UxPlay/                     nucleo: UxPlay 1.74 (AirPlay) con le modifiche di In
   renderers/nx_source.c       Nintendo Switch (nx_usb.c: cavo USB)
   renderers/android_source.c  Android (adb_client.c, scrcpy_proto.c)
   renderers/im_sink.cpp       finestra video: im_window (finestra e input), im_present (disegno),
-                              im_rtxvsr / im_fsr1 / im_sharpen (upscaling), im_hdr (da SDR a HDR), im_motion / im_framegen (frame generation),
+                              im_unscale (annulla l'ingrandimento della console), im_rtxvsr / im_fsr1 / im_sharpen (upscaling), im_hdr (da SDR a HDR), im_motion / im_framegen (frame generation),
                               im_dlssnr (DLSS 5)
   renderers/ble_hid.cpp       tastiera e mouse Bluetooth per l'iPhone
   dlss_bridge/                piccola DLL che chiama il file DLSS 5 dell'utente

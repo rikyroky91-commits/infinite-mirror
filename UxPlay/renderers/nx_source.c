@@ -324,6 +324,8 @@ static void handle_report(char *text) {
                                          "game swapchain ", "the game presents " };
     enum { SWAPCHAIN = 4, PRESENTS = 5 };
     char *last[G_N_ELEMENTS(about)] = { NULL };
+    const char *keep = g_getenv("IM_NX_REPORT");               /* a file for the whole of it, to look into problems */
+    if (keep) g_file_set_contents(keep, text, -1, NULL);
     enum { OTHER, SETTINGS, LOG } part = OTHER;
     for (char *line = text, *next; line; line = next) {
         next = strchr(line, '\n');

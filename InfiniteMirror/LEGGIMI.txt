@@ -136,10 +136,14 @@ NINTENDO SWITCH (CONSOLE CON ATMOSPHÈRE)
   3. Premi "Avvia (Switch)" e avvia un gioco sulla console.
   - Video H.264 fino a 1920x1080, 60 FPS, SDR; audio 48 kHz stereo. Risoluzione, FPS, codec e
     bitrate li decide la console (impostazioni di Switch Frame Tap), quindi nell'app sono bloccati.
-  - QUALITÀ: accanto al bitrate vedi il QP, cioè quanto è compressa l'immagine (più basso è meglio:
-    20-22 alta, oltre 33 si vedono i blocchi). La console lavora a QP fisso ma lo alza da sola quando
-    la rete non regge; se succede, il registro lo dice. Rimedi: adattatore LAN nel dock, Wi-Fi a
-    5 GHz vicino al router, PC collegato via cavo.
+  - QUALITÀ: accanto al bitrate vedi il QP, cioè quanto la console comprime l'immagine (più basso è
+    meglio: 20 alta, oltre 33 si vedono i blocchi). L'app lo chiede alla console a ogni gioco (Switch
+    Frame Tap 0.7.24 o successivo). In rete la console lo alza da sola quando il collegamento non
+    regge. Rimedi: adattatore LAN nel dock, Wi-Fi a 5 GHz vicino al router, PC collegato via cavo.
+  - 1080P FINTO: molti giochi disegnano a 1280x720 o 1600x900 e la console li ingrandisce a 1080p con
+    un filtro che sfoca. L'app se ne accorge, ricalcola l'immagine disegnata dal gioco e fa partire
+    l'upscaling da lì: è più nitida e non devi fare niente. Accanto alla risoluzione compare, per
+    esempio, "1920 x 1080 · il gioco disegna 1600 x 900". Un vero 1080p non viene toccato.
   - Pulsante "Qualità e 1080p...": legge le impostazioni della console (Switch Frame Tap 0.7.24 o
     successivo), dice perché il video è a 720p e scrive sulla scheda SD il QP scelto (da 10 a 40, è
     il "bitrate manuale"), il massimo di 1080p e scale_to_1080. Senza toccare la scheda, sulla
@@ -149,13 +153,13 @@ NINTENDO SWITCH (CONSOLE CON ATMOSPHÈRE)
     dei fotogrammi che la console invia.
   - 1080p: con la console nel dock arriva da solo nei giochi che disegnano a 1080p. Quelli che nel
     dock si fermano prima (per esempio a 1600x900) arrivano a 720p finché non accendi "Scale other
-    docked sizes up to 1080p". In portatile i giochi disegnano a 720p: serve ReverseNX-RT, dall'overlay
+    docked sizes up to 1080p": conviene, l'app ne ricava il 900p intero. In portatile i giochi disegnano a 720p: serve ReverseNX-RT, dall'overlay
     (Ultrahand/Tesla) → ReverseNX-RT → Docked, salva per quel gioco, poi chiudilo e riaprilo.
     Quando arriva 720p il registro dice quale dei casi è, e accanto alla risoluzione compare quella a
     cui disegna il gioco, per esempio "1280 x 720 · il gioco disegna 1600 x 900".
   - CAVO USB: la qualità resta sempre piena (la console la abbassa da sola soltanto in rete). Conviene
-    quindi chiedere la migliore: app Switch Frame Tap → Picture → Quality High, poi riavvia la console.
-    Conta più dell'upscaling, che non può ricreare quello che la compressione ha tolto.
+    quindi chiedere la migliore: app Switch Frame Tap → Picture → Quality High (QP 20). Se è già così,
+    il cavo regge anche di più: con "Qualità e 1080p..." puoi scendere a QP 16.
     1. Sulla console: app Switch Frame Tap → Stream → Connection → "USB - PC viewer" (in NXBeam:
        overlay → USB mode), poi riavvia la console.
     2. Usa un cavo da USB-A (lato PC) a USB-C: con un cavo da USB-C a USB-C il PC può non vederla.

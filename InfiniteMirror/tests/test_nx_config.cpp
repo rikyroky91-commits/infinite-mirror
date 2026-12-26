@@ -36,6 +36,19 @@ int main() {
     CHECK(Why720(free, { vic, "nvstream: game swapchain 1280x720 stride 1280 px" }, w, h) == HANDHELD);
     CHECK(Why720(free, { big, s1080 }, w, h) == NO_MEMORY && Why720(up, { big, s900 }, w, h) == NO_MEMORY);
     CHECK(Why720(free, { vic }, w, h) == UNKNOWN && Why720("", {}, w, h) == UNKNOWN);
+
+    // 1080p enlarged by the console
+    const std::string full = "nvstream: encoding 1920x1080 (1920x1088 coded, SPS-cropped)";
+    const std::string made = "nvstream: encoding 1920x1080 (1920x1088 coded, SPS-cropped; the VIC scales the picture up - scale_to_1080); pipelined";
+    const std::string part = "nvf: the game presents 1280x720 of its 1600x900 picture - the VIC converts only that part";
+    CHECK(Enlarged(up, { made, s900 }, w, h) && w == 1600 && h == 900);
+    CHECK(Enlarged(up, { made, s900, part }, w, h) && w == 1280 && h == 720);
+    CHECK(Enlarged(up, { made }, w, h) && w == 1600 && Enlarged(up, {}, w, h) && w == 1600);
+    CHECK(Enlarged(up, { s900 }, w, h) && w == 1600);
+    CHECK(!Enlarged(up, { full, s1080 }, w, h) && !Enlarged(up, { s1080 }, w, h) && !Enlarged(up, { full, s900 }, w, h));
+    CHECK(!Enlarged(free, { s900 }, w, h) && !Enlarged("", {}, w, h));
+    CHECK(QpNow({ "nvstream: network rate control - QP 26 now, 20-28 this window (quality setting 20), sender busy 91% on average" }) == 26);
+    CHECK(QpNow({ made }) == 0 && QpNow({}) == 0);
     printf("nx_config: %d failed\n", failures);
     return failures != 0;
 }
